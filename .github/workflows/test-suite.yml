@@ -1,0 +1,142 @@
+name: Test Suite
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  version-consistency:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check component versions agree
+        run: bash tools/check_versions.sh
+
+  dsp:
+    name: DSP (CMake + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Configure DSP
+        run: cmake -S packages/dsp -B packages/dsp/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build DSP
+        run: cmake --build packages/dsp/build -j
+      - name: Run DSP tests
+        run: ctest --test-dir packages/dsp/build --output-on-failure
+
+  dsp-tsan:
+    name: DSP (ThreadSanitizer)
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+      TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Configure DSP with TSan
+        run: >-
+          cmake -S packages/dsp -B packages/dsp/build-tsan
+          -DCMAKE_BUILD_TYPE=Debug
+          -DRADIOFORM_SANITIZE=thread
+      - name: Build DSP with TSan
+        run: cmake --build packages/dsp/build-tsan -j
+      - name: Lower ASLR entropy for TSan
+        run: |
+          sudo sysctl -w vm.mmap_rnd_bits=28 || echo "WARN: could not lower ASLR entropy"
+      - name: Run DSP tests under TSan
+        run: ctest --test-dir packages/dsp/build-tsan --output-on-failure
+
+  driver-tests:
+    name: Driver tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Configure driver tests
+        run: cmake -S packages/driver/tests -B packages/driver/tests/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build driver tests
+        run: cmake --build packages/driver/tests/build -j
+      - name: Run driver tests
+        run: ctest --test-dir packages/driver/tests/build --output-on-failure
+
+  driver-build:
+    name: HAL Driver build (universal)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify libASPL submodule
+        run: |
+          set -euo pipefail
+          if [ ! -f packages/driver/vendor/libASPL/CMakeLists.txt ]; then
+            echo "ERROR: libASPL submodule is missing; run git submodule update --init --recursive" >&2
+            exit 1
+          fi
+      - name: Configure driver
+        run: >-
+          cmake -S packages/driver -B packages/driver/build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+      - name: Build driver
+        run: cmake --build packages/driver/build -j
+      - name: Verify universal driver binary
+        run: |
+          set -euo pipefail
+          BIN="packages/driver/build/RadioformDriver.driver/Contents/MacOS/RadioformDriver"
+          lipo "$BIN" -verify_arch arm64 x86_64
+          lipo -archs "$BIN"
+
+  host:
+    name: Host tests and release build
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build DSP dependency
+        run: |
+          cmake -S packages/dsp -B packages/dsp/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build packages/dsp/build -j
+      - name: Run host tests
+        run: cd packages/host && swift test
+      - name: Build host executable (arm64 release)
+        run: swift build --configuration release --package-path packages/host --triple arm64-apple-macosx
+      - name: Build host executable (x86_64 release)
+        run: swift build --configuration release --package-path packages/host --triple x86_64-apple-macosx
+
+  app:
+    name: App tests and release build
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run app tests
+        run: cd apps/mac/RadioformApp && swift test
+      - name: Build app executable (arm64 release)
+        run: swift build --configuration release --package-path apps/mac/RadioformApp --triple arm64-apple-macosx
+      - name: Build app executable (x86_64 release)
+        run: swift build --configuration release --package-path apps/mac/RadioformApp --triple x86_64-apple-macosx

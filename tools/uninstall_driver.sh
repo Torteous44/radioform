@@ -1,17 +1,8 @@
 #!/bin/bash
 # Uninstall Radioform driver (for testing)
+# Delegates to packages/driver/uninstall.sh so install/uninstall behavior stays consistent.
 
-echo "  Uninstalling Radioform driver..."
+set -euo pipefail
 
-osascript -e 'do shell script "rm -rf /Library/Audio/Plug-Ins/HAL/RadioformDriver.driver && killall coreaudiod" with administrator privileges'
-
-if [ $? -eq 0 ]; then
-    echo "OK: Driver uninstalled successfully"
-    echo "OK: Audio system restarted"
-else
-    echo "ERROR: Failed to uninstall driver"
-    exit 1
-fi
-
-echo ""
-echo "Driver removed. Audio system will restart momentarily."
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+exec "$SCRIPT_DIR/../packages/driver/uninstall.sh" "$@"

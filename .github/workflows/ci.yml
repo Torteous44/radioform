@@ -2,97 +2,36 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  dsp:
-    name: DSP (CMake + tests)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
-        with:
-          submodules: true
-      - name: Configure DSP
-        run: cmake -S packages/dsp -B packages/dsp/build -DCMAKE_BUILD_TYPE=Release
-      - name: Build DSP
-        run: cmake --build packages/dsp/build --config Release --parallel
-      - name: Run DSP tests
-        run: |
-          cd packages/dsp/build
-          ctest --output-on-failure
-
-  host:
-    name: Host (Swift)
-    runs-on: macos-14
-    needs: dsp
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
-        with:
-          submodules: true
-      - name: Build DSP dependency (universal)
-        run: |
-          cmake -S packages/dsp -B packages/dsp/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-          cmake --build packages/dsp/build --config Release --parallel
-      - name: Build host engine (universal)
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          swift build --configuration release --package-path packages/host \
-            --triple arm64-apple-macosx
-          swift build --configuration release --package-path packages/host \
-            --triple x86_64-apple-macosx
-
-  driver:
-    name: HAL Driver (optional)
-    runs-on: macos-14
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
-        with:
-          fetch-depth: 0            # we need tags for libASPL version detection
-          submodules: recursive
-      - name: Fetch libASPL tags
-        run: |
-          git -C packages/driver/vendor/libASPL fetch --tags --force --prune --update-shallow
-      - name: Detect libASPL vendor drop
-        id: libaspl
-        run: |
-          if [ -d packages/driver/vendor/libASPL ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Skip driver build (libASPL missing)
-        if: steps.libaspl.outputs.present != 'true'
-        run: echo "::warning::libASPL vendor folder not present; skipping driver build."
-      - name: Build HAL driver (universal)
-        if: steps.libaspl.outputs.present == 'true'
-        run: |
-          cmake -S packages/driver -B packages/driver/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-          cmake --build packages/driver/build --config Release --parallel
+  test:
+    name: Test suite
+    uses: ./.github/workflows/test-suite.yml
+    permissions:
+      contents: read
 
   web:
     name: Web (Next.js)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: apps/web/site/package-lock.json
       - name: Install dependencies

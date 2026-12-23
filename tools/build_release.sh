@@ -2,7 +2,7 @@
 # Master build script for Radioform release builds
 # Builds all components as universal binaries (arm64 + x86_64)
 
-set -e  # Exit on error
+set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -19,6 +19,21 @@ section() {
     echo "----------------------------------------"
 }
 
+verify_universal() {
+    local path="$1"
+    local label="$2"
+
+    if [ ! -e "$path" ]; then
+        echo "ERROR: $label missing at $path" >&2
+        exit 1
+    fi
+    if ! lipo "$path" -verify_arch arm64 x86_64 >/dev/null 2>&1; then
+        echo "ERROR: $label is not universal (need arm64 + x86_64): $(lipo -archs "$path" 2>&1 || true)" >&2
+        exit 1
+    fi
+    echo "  OK: $label [$(lipo -archs "$path")]"
+}
+
 # Build a Swift package for both architectures and lipo into universal binary
 build_swift_universal() {
     local PACKAGE_DIR="$1"
@@ -27,20 +42,25 @@ build_swift_universal() {
     cd "$PACKAGE_DIR"
 
     echo "  Building arm64..."
-    swift build -c release --triple arm64-apple-macosx 2>&1 | tail -1
+    swift build -c release --triple arm64-apple-macosx
 
     echo "  Building x86_64..."
-    swift build -c release --triple x86_64-apple-macosx 2>&1 | tail -1
+    swift build -c release --triple x86_64-apple-macosx
 
     local ARM64_BIN=".build/arm64-apple-macosx/release/$PRODUCT_NAME"
     local X86_BIN=".build/x86_64-apple-macosx/release/$PRODUCT_NAME"
     local UNIVERSAL_DIR=".build/universal/release"
     local UNIVERSAL_BIN="$UNIVERSAL_DIR/$PRODUCT_NAME"
 
-    mkdir -p "$UNIVERSAL_DIR"
-    lipo -create -output "$UNIVERSAL_BIN" "$ARM64_BIN" "$X86_BIN"
+    if [ ! -f "$ARM64_BIN" ] || [ ! -f "$X86_BIN" ]; then
+        echo "ERROR: Swift build did not produce both architecture binaries for $PRODUCT_NAME" >&2
+        exit 1
+    fi
 
-    echo "  Architectures: $(lipo -archs "$UNIVERSAL_BIN")"
+    mkdir -p "$UNIVERSAL_DIR"
+    rm -f "$UNIVERSAL_BIN"
+    lipo -create -output "$UNIVERSAL_BIN" "$ARM64_BIN" "$X86_BIN"
+    verify_universal "$UNIVERSAL_BIN" "$PRODUCT_NAME"
 }
 
 # 1. Build DSP Library (universal via CMAKE_OSX_ARCHITECTURES)
@@ -49,7 +69,8 @@ cd "$PROJECT_ROOT/packages/dsp"
 mkdir -p build
 cd build
 cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" ..
-cmake --build . --config Release
+cmake --build . --config Release --parallel
+verify_universal "$PROJECT_ROOT/packages/dsp/build/libradioform_dsp.a" "DSP library"
 echo "OK: DSP library built (universal)"
 
 # 2. Build HAL Driver (universal via CMAKE_OSX_ARCHITECTURES)
@@ -58,7 +79,8 @@ cd "$PROJECT_ROOT/packages/driver"
 mkdir -p build
 cd build
 cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" ..
-cmake --build . --config Release
+cmake --build . --config Release --parallel
+verify_universal "$PROJECT_ROOT/packages/driver/build/RadioformDriver.driver/Contents/MacOS/RadioformDriver" "HAL driver"
 echo "OK: HAL driver built (universal)"
 
 # 3. Build Audio Host (universal via build-twice + lipo)
@@ -76,6 +98,19 @@ section "5/5 Creating .app Bundle"
 cd "$PROJECT_ROOT"
 "$SCRIPT_DIR/create_app_bundle.sh"
 
+# Final check of every shipped binary (including the Sparkle framework copied
+# into the bundle by create_app_bundle.sh)
+section "Verifying universal binaries"
+verify_universal "$PROJECT_ROOT/packages/dsp/build/libradioform_dsp.a" "DSP library"
+verify_universal "$PROJECT_ROOT/packages/driver/build/RadioformDriver.driver/Contents/MacOS/RadioformDriver" "HAL driver"
+verify_universal "$PROJECT_ROOT/packages/host/.build/universal/release/RadioformHost" "RadioformHost"
+verify_universal "$PROJECT_ROOT/apps/mac/RadioformApp/.build/universal/release/RadioformApp" "RadioformApp"
+SPARKLE_BIN="$PROJECT_ROOT/dist/Radioform.app/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
+if [ ! -e "$SPARKLE_BIN" ]; then
+    SPARKLE_BIN="$PROJECT_ROOT/dist/Radioform.app/Contents/Frameworks/Sparkle.framework/Sparkle"
+fi
+verify_universal "$SPARKLE_BIN" "Sparkle framework"
+
 echo ""
 echo "----------------------------------------"
 echo "  Build Complete! (Universal Binary)"
@@ -83,13 +118,12 @@ echo "----------------------------------------"
 echo ""
 echo "App bundle: $PROJECT_ROOT/dist/Radioform.app"
 echo ""
-echo "Verify architectures:"
-echo "  lipo -archs dist/Radioform.app/Contents/MacOS/RadioformApp"
-echo "  lipo -archs dist/Radioform.app/Contents/MacOS/RadioformHost"
-echo ""
 echo "To test the app:"
 echo "  open dist/Radioform.app"
 echo ""
 echo "To create a DMG:"
 echo "  tools/create_dmg.sh"
+echo ""
+echo "Official signed/notarized releases are built by the GitHub Actions"
+echo "Release workflow (.github/workflows/release.yml) on a v* tag push."
 echo ""

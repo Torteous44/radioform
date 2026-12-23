@@ -1,7 +1,7 @@
 #!/bin/bash
 # Create DMG with custom background for Radioform
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -27,50 +27,62 @@ if [ ! -d "$APP_BUNDLE" ]; then
     exit 1
 fi
 
+# Stage the .app and /Applications symlink in a temp folder (documented
+# create-dmg usage; leaves dist/ and the original bundle untouched).
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/radioform-dmg.XXXXXX")"
+cleanup() {
+    rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
+
+cp -R "$APP_BUNDLE" "$STAGE_DIR/Radioform.app"
+ln -s /Applications "$STAGE_DIR/Applications"
+
+# Remove any existing DMG
+rm -f "$DMG_PATH"
+
 # Check if create-dmg is installed
 if ! command -v create-dmg &> /dev/null; then
     echo -e "${YELLOW}  create-dmg not found. Install with: brew install create-dmg${NC}"
     echo "Falling back to basic DMG creation..."
 
-    # Fallback to basic hdiutil method
-    rm -rf "$PROJECT_ROOT/dist/dmg_temp"
-    mkdir -p "$PROJECT_ROOT/dist/dmg_temp"
-    cp -R "$APP_BUNDLE" "$PROJECT_ROOT/dist/dmg_temp/Radioform.app"
-    ln -s /Applications "$PROJECT_ROOT/dist/dmg_temp/Applications"
-    rm -f "$DMG_PATH"
-    hdiutil create -volname "Radioform" -srcfolder "$PROJECT_ROOT/dist/dmg_temp" -ov -format UDZO -fs HFS+ "$DMG_PATH"
-    rm -rf "$PROJECT_ROOT/dist/dmg_temp"
+    # Fallback to basic hdiutil method (stage already contains app + Applications link)
+    hdiutil create -volname "Radioform" -srcfolder "$STAGE_DIR" -ov -format UDZO -fs HFS+ "$DMG_PATH"
     echo -e "${GREEN}OK: DMG created (basic layout)${NC}"
     exit 0
 fi
 
 # Check if background image exists
+CREATE_DMG_ARGS=(
+    --volname "Radioform"
+    --window-pos 200 120
+    --window-size 660 450
+    --icon-size 100
+    --icon "Radioform.app" 210 220
+    --icon "Applications" 455 220
+    --hide-extension "Radioform.app"
+    --no-internet-enable
+)
+
 if [ ! -f "$BACKGROUND_IMG" ]; then
     echo -e "${YELLOW}  Background image not found at $BACKGROUND_IMG${NC}"
     echo "Creating DMG without custom background..."
-    BACKGROUND_ARG=""
 else
     echo "INFO: Using custom background: $BACKGROUND_IMG"
-    BACKGROUND_ARG="--background $BACKGROUND_IMG"
+    CREATE_DMG_ARGS+=(--background "$BACKGROUND_IMG")
 fi
-
-# Remove any existing DMG
-rm -f "$DMG_PATH"
 
 # Create DMG with create-dmg
 echo " Creating DMG with custom layout..."
 create-dmg \
-    --volname "Radioform" \
-    $BACKGROUND_ARG \
-    --window-pos 200 120 \
-    --window-size 660 450 \
-    --icon-size 100 \
-    --icon "Radioform.app" 210 220 \
-    --app-drop-link 455 220 \
-    --hide-extension "Radioform.app" \
-    --no-internet-enable \
+    "${CREATE_DMG_ARGS[@]}" \
     "$DMG_PATH" \
-    "$APP_BUNDLE"
+    "$STAGE_DIR"
+
+if [ ! -f "$DMG_PATH" ]; then
+    echo "ERROR: create-dmg did not produce $DMG_PATH" >&2
+    exit 1
+fi
 
 echo ""
 echo -e "${GREEN}OK: DMG created successfully!${NC}"
@@ -79,7 +91,7 @@ echo "Location: $DMG_PATH"
 echo "Size: $(du -h "$DMG_PATH" | cut -f1)"
 echo ""
 echo "Next steps:"
-echo "  - Sign: codesign --sign \"Developer ID Application\" \"$DMG_PATH\""
-echo "  - Notarize: xcrun notarytool submit \"$DMG_PATH\" ..."
+echo "  - Sign: codesign --force --timestamp --sign \"Developer ID Application: ...\" \"$DMG_PATH\""
+echo "  - Notarize: ./tools/notarize.sh \"$DMG_PATH\""
 echo "  - Test: open \"$DMG_PATH\""
 echo ""

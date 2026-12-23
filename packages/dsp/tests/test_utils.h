@@ -21,7 +21,7 @@ struct TestStats {
     int failed = 0;
 };
 
-static TestStats g_test_stats;
+inline TestStats g_test_stats;  // inline: one instance shared across all test TUs
 
 // Test registry - using explicit function to avoid static init issues
 static std::vector<std::pair<std::string, std::function<void()>>>& get_test_registry() {
@@ -77,7 +77,7 @@ static std::vector<std::pair<std::string, std::function<void()>>>& get_test_regi
 
 #define PASS() g_test_stats.passed++
 
-static int run_all_tests() {
+inline int run_all_tests() {
     std::cout << "\n========================================\n";
     std::cout << "Running Radioform DSP Test Suite\n";
     std::cout << "========================================\n\n";

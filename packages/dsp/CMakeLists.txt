@@ -15,7 +15,15 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Sanitizer option: "" (off), "thread", or "address"
+set(RADIOFORM_SANITIZE "" CACHE STRING "Build with sanitizer: empty, thread, or address")
+set_property(CACHE RADIOFORM_SANITIZE PROPERTY STRINGS "" thread address)
+
 # Compiler flags
+# Release uses explicit safe flags instead of -ffast-math:
+# -ffast-math enables reassociation/reciprocal/contract transformations that can
+# change filter numerics and break NaN/Inf handling.  -O3 -fno-math-errno keeps
+# IEEE semantics for the DSP math.
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     add_compile_options(
         -Wall
@@ -23,16 +31,23 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         -Wpedantic
         -Wno-unused-parameter
         $<$<CONFIG:Release>:-O3>
-        $<$<CONFIG:Release>:-ffast-math>
-        $<$<CONFIG:Release>:-fno-finite-math-only>  # Preserve NaN/Inf handling
+        $<$<CONFIG:Release>:-fno-math-errno>
         $<$<CONFIG:Debug>:-g>
         $<$<CONFIG:Debug>:-O0>
-        $<$<CONFIG:Debug>:-fsanitize=address>
     )
 
-    # Link sanitizer in debug mode
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        add_link_options(-fsanitize=address)
+    if(RADIOFORM_SANITIZE)
+        string(TOLOWER "${RADIOFORM_SANITIZE}" _rf_sanitize_lower)
+        if(_rf_sanitize_lower STREQUAL "thread" OR _rf_sanitize_lower STREQUAL "tsan")
+            set(_rf_san_flags -fsanitize=thread -fno-omit-frame-pointer -g)
+        elseif(_rf_sanitize_lower STREQUAL "address" OR _rf_sanitize_lower STREQUAL "asan")
+            set(_rf_san_flags -fsanitize=address -fno-omit-frame-pointer -g)
+        else()
+            message(FATAL_ERROR "Unknown RADIOFORM_SANITIZE='${RADIOFORM_SANITIZE}' (use empty, thread, or address)")
+        endif()
+        add_compile_options(${_rf_san_flags})
+        add_link_options(${_rf_san_flags})
+        add_compile_definitions(RADIOFORM_SANITIZED=1)
     endif()
 endif()
 
@@ -110,7 +125,7 @@ endif()
 # Objective-C++ Bridge (macOS/iOS)
 # ============================================================================
 
-option(BUILD_BRIDGE "Build Objective-C++ bridge for Swift" ON)
+option(BUILD_BRIDGE "Build Objective-C++ bridge for Swift (unused legacy bridge)" OFF)
 
 if(BUILD_BRIDGE AND APPLE)
     add_subdirectory(bridge)
@@ -149,6 +164,7 @@ message(STATUS "  Version: ${PROJECT_VERSION}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "  Build tests: ${BUILD_TESTS}")
+message(STATUS "  Sanitizer: ${RADIOFORM_SANITIZE}")
 if(APPLE)
     message(STATUS "  macOS architectures: ${CMAKE_OSX_ARCHITECTURES}")
     message(STATUS "  macOS deployment target: ${CMAKE_OSX_DEPLOYMENT_TARGET}")

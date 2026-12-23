@@ -7,12 +7,28 @@
  *
  * Thread Safety:
  * - Engine creation/destruction: NOT thread-safe (call from main thread)
- * - Parameter updates: Thread-safe (can call from any thread)
- * - Process function: Realtime-safe (call only from audio thread)
+ * - radioform_dsp_apply_preset(), radioform_dsp_update_band_*(),
+ *   radioform_dsp_update_preamp(): safe to call concurrently with the audio
+ *   thread.  They precompute parameters off the audio thread and publish them
+ *   through a lock-free triple buffer; the audio thread picks up the newest
+ *   parameters at the start of each process call and smoothly transitions.
+ *   Non-RT writers are serialized among themselves with a mutex.
+ * - radioform_dsp_get_preset(): safe to call from any non-audio thread;
+ *   serialized with the other non-RT preset writers (never locks RT path).
+ * - radioform_dsp_set_bypass(): atomic, safe from any thread.  Audio thread
+ *   crossfades processed/dry over ~5 ms on changes; steady-state bypass is
+ *   bit-perfect passthrough.
+ * - radioform_dsp_reset() and radioform_dsp_set_sample_rate(): MUST NOT be
+ *   called concurrently with radioform_dsp_process_*() or with parameter
+ *   update calls.  Call them only while audio processing is stopped.
+ * - Process functions: realtime-safe (call only from one audio thread).
  *
  * Realtime Safety:
- * - radioform_dsp_process_*() functions are lock-free and allocation-free
- * - radioform_dsp_set_bypass() is lock-free
+ * - radioform_dsp_process_*() functions are wait-free/lock-free,
+ *   allocation-free, and handle arbitrary frame counts in fixed-size chunks.
+ *   They enable FTZ/DAZ for the duration of the call and restore the caller's
+ *   exact FP control register state on return.
+ * - radioform_dsp_set_bypass() is lock-free.
  * - All other functions may allocate and should not be called from audio thread
  */
 
@@ -61,7 +77,8 @@ void radioform_dsp_destroy(radioform_dsp_engine_t* engine);
  * @param engine Engine instance (must not be NULL)
  *
  * @note Useful when seeking in audio or recovering from underrun.
- * @note Not realtime-safe with concurrent processing.
+ * @note MUST NOT be called concurrently with process calls or parameter
+ *       updates; call only while audio processing is stopped.
  */
 void radioform_dsp_reset(radioform_dsp_engine_t* engine);
 
@@ -74,6 +91,8 @@ void radioform_dsp_reset(radioform_dsp_engine_t* engine);
  *
  * @note Recalculates coefficients and reinitializes related state.
  * @note NOT realtime-safe.
+ * @note MUST NOT be called concurrently with process calls or parameter
+ *       updates; call only while audio processing is stopped.
  */
 radioform_error_t radioform_dsp_set_sample_rate(
     radioform_dsp_engine_t* engine,
@@ -137,9 +156,11 @@ void radioform_dsp_process_planar(
  * @param preset Preset configuration (must not be NULL)
  * @return RADIOFORM_OK on success, error code otherwise
  *
- * @note NOT realtime-safe (recalculates filter coefficients)
- * @note Band coefficients are applied immediately; preamp changes follow smoother settings
- * @note Call this from UI thread, not audio thread
+ * @note NOT realtime-safe (recalculates filter coefficients and may lock
+ *       among non-RT writers), but IS safe to call concurrently with audio
+ *       processing: parameters are handed off lock-free and all band changes
+ *       (including enable/disable) are ramped over ~10 ms, preamp is smoothed.
+ * @note Call this from UI/control thread, not audio thread
  */
 radioform_error_t radioform_dsp_apply_preset(
     radioform_dsp_engine_t* engine,
@@ -152,6 +173,10 @@ radioform_error_t radioform_dsp_apply_preset(
  * @param engine Engine instance (must not be NULL)
  * @param preset Pointer to preset struct to fill (must not be NULL)
  * @return RADIOFORM_OK on success, error code otherwise
+ *
+ * @note Returns the last preset successfully applied (or updated via the
+ *       realtime update functions).  Safe to call concurrently with process
+ *       calls and with apply_preset/update_*; non-RT only.
  */
 radioform_error_t radioform_dsp_get_preset(
     radioform_dsp_engine_t* engine,
@@ -186,7 +211,9 @@ radioform_error_t radioform_dsp_preset_validate(const radioform_preset_t* preset
  * @param bypass true to bypass DSP (passthrough), false to process
  *
  * @note REALTIME-SAFE: Uses atomic operation, safe to call from any thread
- * @note Bypass is instant (no ramping) to preserve audio in emergency
+ * @note The audio thread crossfades between processed and dry over ~5 ms on
+ *       bypass changes to avoid clicks.  Once settled in bypass, output is
+ *       bit-perfect passthrough of the input.
  */
 void radioform_dsp_set_bypass(radioform_dsp_engine_t* engine, bool bypass);
 
@@ -205,8 +232,9 @@ bool radioform_dsp_get_bypass(const radioform_dsp_engine_t* engine);
  * @param band_index Band index (0 to num_bands-1)
  * @param gain_db New gain in dB (-12.0 to +12.0)
  *
- * @note REALTIME-SAFE: Queues parameter change, applied with smoothing
- * @note Safe to call from UI thread while audio is processing
+ * @note REALTIME-SAFE: lock-free handoff to audio thread, applied with smoothing
+ * @note Safe to call from UI thread while audio is processing; also updates
+ *       the preset returned by radioform_dsp_get_preset()
  * @note Changes are applied over ~10ms to avoid zipper noise
  */
 void radioform_dsp_update_band_gain(
@@ -221,7 +249,7 @@ void radioform_dsp_update_band_gain(
  * @param engine Engine instance (must not be NULL)
  * @param gain_db New preamp gain in dB (-12.0 to +12.0)
  *
- * @note REALTIME-SAFE: Queues parameter change, applied with smoothing
+ * @note REALTIME-SAFE: lock-free handoff to audio thread, applied with smoothing
  */
 void radioform_dsp_update_preamp(
     radioform_dsp_engine_t* engine,
@@ -295,9 +323,9 @@ const char* radioform_dsp_get_version(void);
  * degradation (10-100x slowdown) on some CPUs. This function enables
  * hardware flush-to-zero (FTZ) and denormals-are-zero (DAZ) modes.
  *
- * @note This affects only the calling thread
- * @note Automatically called in radioform_dsp_create(), but you should
- *       also call this once from your audio thread for best performance
+ * @note This affects only the calling thread.  Process functions also enable
+ *       FTZ/DAZ for the duration of each call and restore the caller's FP
+ *       control state on return, so calling this explicitly is optional.
  * @note REALTIME-SAFE: No allocations, just sets CPU flags
  *
  * Example usage:

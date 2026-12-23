@@ -5,6 +5,7 @@
 
 #include "test_utils.h"
 #include "radioform_dsp.h"
+#include <algorithm>
 
 using namespace dsp_test;
 
@@ -335,6 +336,83 @@ TEST(engine_reset_clears_state) {
     radioform_stats_t stats;
     radioform_dsp_get_stats(engine, &stats);
     ASSERT_EQ(stats.frames_processed, 0);
+
+    radioform_dsp_destroy(engine);
+    PASS();
+}
+
+TEST(engine_bypass_toggle_is_clickfree) {
+    auto* engine = radioform_dsp_create(48000);
+    ASSERT(engine != nullptr);
+
+    radioform_preset_t boost;
+    radioform_dsp_preset_init_flat(&boost);
+    boost.num_bands = 1;
+    boost.bands[0].enabled = true;
+    boost.bands[0].frequency_hz = 1000.0f;
+    boost.bands[0].gain_db = 12.0f;
+    boost.bands[0].q_factor = 1.0f;
+    boost.bands[0].type = RADIOFORM_FILTER_PEAK;
+    ASSERT_EQ(radioform_dsp_apply_preset(engine, &boost), RADIOFORM_OK);
+    radioform_dsp_set_bypass(engine, false);
+
+    const float amplitude = 0.25f;
+    // Settle boost ramp
+    {
+        auto settle = generate_sine(4800, 1000.0f, 48000.0f);
+        for (float& v : settle) v *= amplitude;
+        std::vector<float> tmp_l(settle.size()), tmp_r(settle.size());
+        radioform_dsp_process_planar(
+            engine, settle.data(), settle.data(), tmp_l.data(), tmp_r.data(), settle.size());
+    }
+
+    auto input_l = generate_sine(9600, 1000.0f, 48000.0f);
+    for (float& v : input_l) v *= amplitude;
+    auto input_r = input_l;
+    std::vector<float> out_l(input_l.size(), 0.0f);
+    std::vector<float> out_r(input_r.size(), 0.0f);
+
+    const uint32_t chunk = 256;
+    for (uint32_t off = 0; off < input_l.size(); off += chunk) {
+        if (off == 2048) {
+            radioform_dsp_set_bypass(engine, true);
+        } else if (off == 6144) {
+            radioform_dsp_set_bypass(engine, false);
+        }
+        const uint32_t n = std::min<uint32_t>(chunk, input_l.size() - off);
+        radioform_dsp_process_planar(
+            engine,
+            input_l.data() + off, input_r.data() + off,
+            out_l.data() + off, out_r.data() + off,
+            n
+        );
+    }
+
+    float max_delta = 0.0f;
+    bool finite = true;
+    for (size_t i = 0; i < out_l.size(); ++i) {
+        if (!std::isfinite(out_l[i]) || !std::isfinite(out_r[i])) finite = false;
+        if (i > 0) {
+            max_delta = std::max(max_delta, std::fabs(out_l[i] - out_l[i - 1]));
+        }
+    }
+    ASSERT(finite);
+    // Max slope of the boosted 1 kHz sine (~0.996 amplitude) is ~0.13; a jump
+    // between wet and dry would be much larger (instant bypass click).
+    ASSERT(max_delta < 0.35f);
+
+    // After the 5 ms crossfade down, steady bypass is bit-perfect passthrough.
+    // Toggle happens at frame 2048, ramp is 240 frames, next call starts 2304.
+    for (size_t i = 2304; i < 6144; ++i) {
+        ASSERT(out_l[i] == input_l[i]);
+        ASSERT(out_r[i] == input_r[i]);
+    }
+
+    // After toggling bypass off, wet path returns (boosted output)
+    const size_t tail_start = out_l.size() - 1024;
+    auto tail_out = std::vector<float>(out_l.begin() + tail_start, out_l.end());
+    auto tail_in = std::vector<float>(input_l.begin() + tail_start, input_l.end());
+    ASSERT(measure_rms(tail_out) > measure_rms(tail_in) * 2.0f);
 
     radioform_dsp_destroy(engine);
     PASS();

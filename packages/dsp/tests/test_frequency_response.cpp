@@ -5,6 +5,7 @@
 
 #include "test_utils.h"
 #include "radioform_dsp.h"
+#include <algorithm>
 
 using namespace dsp_test;
 
@@ -373,6 +374,140 @@ TEST(freq_response_thd_remains_low) {
 
     // THD should remain below 0.1% for this linear EQ configuration.
     ASSERT(thd < 0.001f);
+
+    radioform_dsp_destroy(engine);
+    PASS();
+}
+
+TEST(freq_response_preset_change_while_processing_is_clickfree) {
+    auto* engine = radioform_dsp_create(48000);
+    ASSERT(engine != nullptr);
+
+    radioform_preset_t flat;
+    radioform_dsp_preset_init_flat(&flat);
+    ASSERT_EQ(radioform_dsp_apply_preset(engine, &flat), RADIOFORM_OK);
+    radioform_dsp_set_bypass(engine, false);
+
+    const float amplitude = 0.25f;
+    auto input_l = generate_sine(9600, 1000.0f, 48000.0f);
+    for (float& v : input_l) v *= amplitude;
+    auto input_r = input_l;
+    std::vector<float> out_l(input_l.size(), 0.0f);
+    std::vector<float> out_r(input_r.size(), 0.0f);
+
+    // +12 dB peak at 1 kHz, Q=1.  Changing from flat to this instantly would
+    // jump the waveform amplitude; coefficients must ramp (~10 ms).
+    radioform_preset_t boost;
+    radioform_dsp_preset_init_flat(&boost);
+    boost.num_bands = 1;
+    boost.bands[0].enabled = true;
+    boost.bands[0].frequency_hz = 1000.0f;
+    boost.bands[0].gain_db = 12.0f;
+    boost.bands[0].q_factor = 1.0f;
+    boost.bands[0].type = RADIOFORM_FILTER_PEAK;
+
+    const uint32_t chunk = 256;
+    for (uint32_t off = 0; off < input_l.size(); off += chunk) {
+        if (off == 2048) {
+            ASSERT_EQ(radioform_dsp_apply_preset(engine, &boost), RADIOFORM_OK);
+        }
+        const uint32_t n = std::min<uint32_t>(chunk, input_l.size() - off);
+        radioform_dsp_process_planar(
+            engine,
+            input_l.data() + off, input_r.data() + off,
+            out_l.data() + off, out_r.data() + off,
+            n
+        );
+    }
+
+    for (size_t i = 0; i < out_l.size(); ++i) {
+        ASSERT(std::isfinite(out_l[i]));
+        ASSERT(std::isfinite(out_r[i]));
+    }
+    ASSERT(signals_identical(out_l, out_r)); // identical channels stay identical
+
+    float max_delta = 0.0f;
+    for (size_t i = 1; i < out_l.size(); ++i) {
+        max_delta = std::max(max_delta, std::fabs(out_l[i] - out_l[i - 1]));
+    }
+    // Steady-state max slope of the boosted output sine
+    float steady_delta = 0.0f;
+    for (size_t i = out_l.size() - 1024 + 1; i < out_l.size(); ++i) {
+        steady_delta = std::max(steady_delta, std::fabs(out_l[i] - out_l[i - 1]));
+    }
+    // Click-free transition: no sample step far beyond the sine's own slope
+    ASSERT(max_delta < 2.5f * steady_delta + 0.005f);
+    ASSERT(max_delta < 0.4f);
+
+    // Boost actually took effect after the transition
+    const size_t tail_start = out_l.size() - 1024;
+    auto tail_out = std::vector<float>(out_l.begin() + tail_start, out_l.end());
+    auto tail_in = std::vector<float>(input_l.begin() + tail_start, input_l.end());
+    ASSERT(measure_rms(tail_out) > measure_rms(tail_in) * 2.0f);
+
+    radioform_dsp_destroy(engine);
+    PASS();
+}
+
+TEST(freq_response_disable_band_ramps_to_flat_clickfree) {
+    auto* engine = radioform_dsp_create(48000);
+    ASSERT(engine != nullptr);
+
+    radioform_preset_t boost;
+    radioform_dsp_preset_init_flat(&boost);
+    boost.num_bands = 1;
+    boost.bands[0].enabled = true;
+    boost.bands[0].frequency_hz = 1000.0f;
+    boost.bands[0].gain_db = 12.0f;
+    boost.bands[0].q_factor = 1.0f;
+    boost.bands[0].type = RADIOFORM_FILTER_PEAK;
+    ASSERT_EQ(radioform_dsp_apply_preset(engine, &boost), RADIOFORM_OK);
+    radioform_dsp_set_bypass(engine, false);
+
+    const float amplitude = 0.25f;
+    // Settle the boost ramp (4800 frames = 100 cycles at 1 kHz)
+    {
+        auto settle = generate_sine(4800, 1000.0f, 48000.0f);
+        for (float& v : settle) v *= amplitude;
+        std::vector<float> tmp_l(settle.size()), tmp_r(settle.size());
+        radioform_dsp_process_planar(
+            engine, settle.data(), settle.data(), tmp_l.data(), tmp_r.data(), settle.size());
+    }
+
+    auto input_l = generate_sine(9600, 1000.0f, 48000.0f);
+    for (float& v : input_l) v *= amplitude;
+    auto input_r = input_l;
+    std::vector<float> out_l(input_l.size(), 0.0f);
+    std::vector<float> out_r(input_r.size(), 0.0f);
+
+    radioform_preset_t disabled = boost;
+    disabled.bands[0].enabled = false;
+
+    const uint32_t chunk = 256;
+    for (uint32_t off = 0; off < input_l.size(); off += chunk) {
+        if (off == 2048) {
+            ASSERT_EQ(radioform_dsp_apply_preset(engine, &disabled), RADIOFORM_OK);
+        }
+        const uint32_t n = std::min<uint32_t>(chunk, input_l.size() - off);
+        radioform_dsp_process_planar(
+            engine,
+            input_l.data() + off, input_r.data() + off,
+            out_l.data() + off, out_r.data() + off,
+            n
+        );
+    }
+
+    for (size_t i = 1; i < out_l.size(); ++i) {
+        ASSERT(std::isfinite(out_l[i]));
+        const float delta = std::fabs(out_l[i] - out_l[i - 1]);
+        ASSERT(delta < 0.4f);
+    }
+
+    // Disabled/ramped-out band should return to (near) flat passthrough
+    const size_t tail_start = out_l.size() - 1024;
+    auto tail_out = std::vector<float>(out_l.begin() + tail_start, out_l.end());
+    auto tail_in = std::vector<float>(input_l.begin() + tail_start, input_l.end());
+    ASSERT_NEAR(measure_rms(tail_out), measure_rms(tail_in), 0.02f);
 
     radioform_dsp_destroy(engine);
     PASS();

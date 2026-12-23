@@ -23,8 +23,37 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g -fsanitize=address")
 
-# libASPL
-add_subdirectory(vendor/libASPL)
+# libASPL (vendored under vendor/libASPL)
+#
+# Build the vendored sources as a local target instead of calling
+# add_subdirectory(vendor/libASPL): the upstream CMakeLists runs
+# `git describe --tags` at configure time and errors out for shallow submodule
+# checkouts that have no tags. Building the checked-in sources directly works
+# for pristine submodule checkouts without touching the vendored tree.
+set(LIBASPL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/libASPL")
+if(NOT EXISTS "${LIBASPL_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "libASPL submodule is missing. Run: git submodule update --init --recursive")
+endif()
+file(GLOB LIBASPL_SOURCES CONFIGURE_DEPENDS "${LIBASPL_DIR}/src/*.cpp")
+if(NOT LIBASPL_SOURCES)
+    message(FATAL_ERROR "No libASPL sources found under ${LIBASPL_DIR}/src")
+endif()
+add_library(libASPL STATIC ${LIBASPL_SOURCES})
+target_include_directories(libASPL PUBLIC "${LIBASPL_DIR}/include")
+target_link_libraries(libASPL PUBLIC "-framework CoreFoundation")
+target_compile_features(libASPL PUBLIC cxx_std_17)
+set_target_properties(libASPL PROPERTIES
+    OUTPUT_NAME ASPL
+    POSITION_INDEPENDENT_CODE ON
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(libASPL PRIVATE
+        -Wall
+        -Wextra
+        -Wno-invalid-offsetof
+        -Wno-unused-parameter
+    )
+endif()
 
 # Radioform Driver sources
 set(DRIVER_SOURCES
@@ -64,7 +93,5 @@ set_target_properties(RadioformDriver PROPERTIES
 
 message(STATUS "Radioform HAL Driver configured")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
-message(STATUS "  Multi-format: YES (int16/24/32, float32/64)")
-message(STATUS "  Multi-rate: YES (44.1-192 kHz)")
-message(STATUS "  Multi-channel: YES (1-8 channels)")
+message(STATUS "  Proxy format: 48 kHz stereo")
 message(STATUS "  Install manually to: /Library/Audio/Plug-Ins/HAL/")

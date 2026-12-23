@@ -6,11 +6,13 @@ Digital signal processing core for Radioform. The library provides a C ABI (`inc
 
 - 10-band parametric EQ (`RADIOFORM_MAX_BANDS = 10`)
 - Seven filter types: peak, low shelf, high shelf, low pass, high pass, notch, band pass
-- Stereo processing in interleaved and planar formats
-- Preamp control and optional soft limiter
+- Stereo processing in interleaved and planar formats (block/band-major DSP, no per-call heap allocation)
+- Preamp control and optional stereo-linked peak limiter (instant attack, ~100 ms release, zero lookahead)
 - DC blocker stage to reduce offset buildup
-- C ABI with POD types for C / ObjC++ / Swift interop
-- Objective-C++ wrapper (`RadioformDSPEngine`) for Foundation-friendly Swift usage
+- Lock-free, allocation-free preset/parameter handoff with smoothed coefficient transitions (~10 ms) and click-free bypass crossfade (~5 ms)
+- Per-call FTZ/DAZ with caller FP-control restoration (no permanent host thread state change)
+- C ABI with POD types for C / ObjC++ / Swift interop and compile-time ABI layout tests
+- Legacy Objective-C++ wrapper (`RadioformDSPEngine`); bridge is not built by default (`BUILD_BRIDGE=OFF`)
 
 ## Architecture
 
@@ -75,7 +77,13 @@ cmake --build build
 
 ```bash
 ./build/tests/radioform_dsp_tests
+# or via CTest
+ctest --test-dir build --output-on-failure
 ```
+
+The test suite includes a throughput benchmark that prints ns/frame for 10
+active bands at 48 kHz and (in optimized, non-sanitized builds) asserts it stays
+well below 2% of one CPU core.
 
 ### Process WAV Files
 
@@ -113,21 +121,61 @@ engine.bypass = true
 - EQ Q range (preset validation): 0.1 to 10.0
 - Limiter threshold range: -6 dB to 0 dB
 
+## Limiter Behavior
+
+The limiter is a stereo-linked feed-forward peak limiter (zero lookahead):
+
+- Gain is computed from `max(|L|, |R|)` and applied identically to both channels.
+- Attack is instantaneous; release is a smooth exponential with a ~100 ms time constant.
+- Signals below threshold pass through at exact unity gain (bit-exact).
+- A final safety soft-clip acts only above threshold and asymptotically caps
+  output at `threshold * (1 + 1e-4)`, so output never exceeds threshold (+ tiny epsilon).
+- Replaces the old memoryless waveshaper, which distorted program material
+  starting at 80% of threshold (~-2 dBFS).
+
 ## Tests and Verification
 
-`tests/test_main.cpp` registers 33 automated tests covering:
+`tests/test_main.cpp` registers 46 automated tests covering:
 
 - Preset initialization and validation
 - Parameter smoothing behavior
-- Biquad behavior and frequency-dependent attenuation/boost
-- Engine lifecycle, bypass behavior, limiter behavior, statistics
-- Frequency response scenarios and THD check (`freq_response_thd_remains_low` asserts THD < 0.001)
+- Biquad behavior, frequency-dependent attenuation/boost, stereo-identical
+  per-frame coefficient smoothing, and peak-bandwidth vs analog prototype
+- Engine lifecycle, bit-perfect steady bypass, click-free bypass crossfade,
+  limiter behavior, statistics
+- Frequency response scenarios, THD check (`freq_response_thd_remains_low`
+  asserts THD < 0.001), and click-free preset/band-disable transitions
+- Limiter transparency (THD+N < -90 dB below threshold), overdriven THD/bound,
+  stereo link
+- Denormal suppression active during process and caller FP state restored
+- Lock-free concurrency stress (preset/bypass/update vs processing) and
+  thread-safe `get_preset`
+- 10-band throughput benchmark at 48 kHz
+- Compile-time ABI layout assertions in both C (`_Static_assert`) and C++
+  (`static_assert`) for `radioform_band_t`, `radioform_preset_t`,
+  `radioform_stats_t`
 
 ## Realtime/Threading Notes
 
-- `radioform_dsp_process_interleaved` and `radioform_dsp_process_planar` are implemented without heap allocation.
-- Bypass state is controlled via `std::atomic<bool>`.
-- Use the API thread-safety contract in `include/radioform_dsp.h` as the authoritative reference for calling patterns.
+- `radioform_dsp_process_interleaved` and `radioform_dsp_process_planar` are
+  lock-free/wait-free and allocation-free. They process arbitrary frame counts
+  in fixed 512-frame chunks using preallocated scratch inside the engine.
+- Preset and parameter updates (`radioform_dsp_apply_preset`,
+  `radioform_dsp_update_band_gain/frequency/q`, `radioform_dsp_update_preamp`)
+  validate/precompute off the audio thread and publish through a lock-free
+  triple buffer; the audio thread picks up the newest parameters at the start
+  of each process call and ramps coefficients/preamp (~10 ms). Disabled bands
+  ramp to flat before being skipped.
+- `radioform_dsp_get_preset` is serialized with non-RT writers via a mutex;
+  the audio thread never locks.
+- Bypass is atomic; the audio thread crossfades processed/dry over ~5 ms.
+  Steady-state bypass is bit-perfect passthrough.
+- `radioform_dsp_reset` and `radioform_dsp_set_sample_rate` must not be called
+  concurrently with process calls or parameter updates.
+- Process calls enable FTZ/DAZ for the call and restore the caller's exact FP
+  control register state on return.
+- Use the API thread-safety contract in `include/radioform_dsp.h` as the
+  authoritative reference for calling patterns.
 
 ## Build Options
 
@@ -135,9 +183,21 @@ engine.bypass = true
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake -B build -DCMAKE_BUILD_TYPE=Debug
 cmake -B build -DBUILD_TESTS=OFF
-cmake -B build -DBUILD_BRIDGE=OFF
+cmake -B build -DBUILD_BRIDGE=ON   # legacy ObjC++ bridge, default OFF
 cmake -B build -DBUILD_TOOLS=OFF
+
+# ThreadSanitizer / AddressSanitizer:
+cmake -B build-tsan -DCMAKE_BUILD_TYPE=Release -DRADIOFORM_SANITIZE=thread
+cmake --build build-tsan -j8
+./build-tsan/tests/radioform_dsp_tests
+
+cmake -B build-asan -DCMAKE_BUILD_TYPE=Release -DRADIOFORM_SANITIZE=address
+cmake --build build-asan -j8
+./build-asan/tests/radioform_dsp_tests
 ```
+
+Release flags use explicit safe options (`-O3 -fno-math-errno`) rather than
+`-ffast-math`, preserving IEEE filter numerics and NaN/Inf handling.
 
 ## Documentation
 

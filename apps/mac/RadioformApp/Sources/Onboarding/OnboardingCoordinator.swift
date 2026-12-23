@@ -1,15 +1,18 @@
 import Foundation
 import SwiftUI
 import AppKit
+import RadioformAppCore
 
 /// Coordinates the onboarding window lifecycle and flow
 class OnboardingCoordinator: ObservableObject {
     @Published var currentWindow: OnboardingWindow?
     var onComplete: (() -> Void)?
+    private var isCompleting = false
 
     /// Show the onboarding window
     func show(onComplete: @escaping () -> Void) {
         self.onComplete = onComplete
+        isCompleting = false
 
         // Close existing window if any
         close()
@@ -31,15 +34,21 @@ class OnboardingCoordinator: ObservableObject {
         print("Onboarding window closed")
     }
 
-    /// Handle onboarding completion
+    /// Handle onboarding completion (idempotent to avoid duplicate status items)
     func complete() {
+        guard !isCompleting else {
+            print("Onboarding already completing, ignoring duplicate completion")
+            return
+        }
+        isCompleting = true
         print("OnboardingCoordinator.complete() called")
-        OnboardingState.markCompleted()
+        OnboardingState.markCompleted(driverInstalled: VersionManager.isDriverInstalled())
         close()
 
-        // Call completion handler to notify app
+        let completion = onComplete
+        onComplete = nil
         print("Calling onComplete handler...")
-        onComplete?()
+        completion?()
         print("Onboarding completed")
     }
 }

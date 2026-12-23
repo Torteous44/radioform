@@ -8,13 +8,14 @@ interface FaqStepProps {
   width: number;
   height: number;
   alt: string;
-  /** The text shown when toggled to "tell me" mode. */
+  /** The text explanation shown in "Tell me" mode (the default). */
   children: React.ReactNode;
 }
 
 /**
- * An FAQ answer that shows a hand-drawn sketch by default, with a toggle to
- * read the same thing in words. The swap fades quickly (see .rf-fade).
+ * An FAQ answer that shows the explanation in words by default, with a toggle
+ * to view the hand-drawn sketch of the same thing. The swap fades quickly
+ * (see .rf-fade).
  */
 export default function FaqStep({ src, width, height, alt, children }: FaqStepProps) {
   const [mode, setMode] = useState<"image" | "text">("text");
@@ -39,8 +40,7 @@ export default function FaqStep({ src, width, height, alt, children }: FaqStepPr
       <button
         type="button"
         onClick={() => setMode((m) => (m === "image" ? "text" : "image"))}
-        aria-label={mode === "image" ? "Show text" : "Show image"}
-        className="mt-3 inline-flex cursor-pointer items-center gap-1.5 text-xs text-neutral-400 transition-colors hover:text-neutral-700 hover:underline"
+        className="mt-3 inline-flex cursor-pointer items-center gap-1.5 text-xs text-neutral-600 transition-colors hover:text-neutral-900 hover:underline"
       >
         <span key={`label-${mode}`} className="rf-fade">
           {mode === "image" ? "Tell me" : "Show me"}

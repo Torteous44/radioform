@@ -45,7 +45,6 @@ playground.xcworkspace
 .swiftpm/
 # Packages/ -- commented out to not ignore our packages/ directory
 Package.pins
-Package.resolved
 
 # CocoaPods
 Pods/
@@ -59,6 +58,7 @@ compile_commands.json
 CTestTestfile.cmake
 _deps/
 build/
+build-*/
 out/
 
 # C/C++

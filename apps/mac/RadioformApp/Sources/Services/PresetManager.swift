@@ -1,11 +1,6 @@
 import Foundation
-
-enum PresetError: Error {
-    case invalidPreset
-    case fileNotFound
-    case encodingFailed
-    case decodingFailed
-}
+import Combine
+import RadioformAppCore
 
 /// Result of mapping a preset's bands to the standard 10-band UI frequencies
 struct MappedBandResult {
@@ -13,29 +8,67 @@ struct MappedBandResult {
     var qFactors: [Float]
     var filterTypes: [FilterType]
     var frequencies: [Float]
+    var enabled: [Bool]
     var warnings: [String]
 }
 
+/// Observable container for live band values. Keeping these separate from PresetManager's
+/// structural state limits redraw scope while a slider is being dragged.
+final class BandValues: ObservableObject {
+    @Published var gains: [Float] = Array(repeating: 0, count: 10)
+    @Published var qFactors: [Float] = Array(repeating: 1.0, count: 10)
+    @Published var filterTypes: [FilterType] = Array(repeating: .peak, count: 10)
+    @Published var frequencies: [Float] = EQPreset.standardFrequencies
+    @Published var preampDb: Float = 0.0
+    @Published var limiterEnabled: Bool = true
+    @Published var limiterThresholdDb: Float = -1.0
+}
+
 /// Manages loading, saving, and organizing presets
-class PresetManager: ObservableObject {
+final class PresetManager: ObservableObject {
     static let shared = PresetManager()
-    static let customPresetName = "Custom"
+    static let customPresetName = PresetSelection.unsavedName
 
     @Published var bundledPresets: [EQPreset] = []
     @Published var userPresets: [EQPreset] = []
     @Published var currentPreset: EQPreset?
     @Published var isEnabled: Bool = true
-    @Published var currentBands: [Float] = Array(repeating: 0, count: 10)  // Current gain values for 10 bands
+    @Published var lastErrorMessage: String?
 
-    // Per-band advanced settings
-    @Published var currentQFactors: [Float] = Array(repeating: 1.0, count: 10)
-    @Published var currentFilterTypes: [FilterType] = Array(repeating: .peak, count: 10)
-    @Published var currentFrequencies: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    // Live band values live in a separate observable so drags don't redraw the whole popover.
+    let bandValues = BandValues()
 
-    // Global settings
-    @Published var currentPreampDb: Float = 0.0
-    @Published var currentLimiterEnabled: Bool = true
-    @Published var currentLimiterThresholdDb: Float = -1.0
+    var currentBands: [Float] {
+        get { bandValues.gains }
+        set { bandValues.gains = newValue }
+    }
+    var currentQFactors: [Float] {
+        get { bandValues.qFactors }
+        set { bandValues.qFactors = newValue }
+    }
+    var currentFilterTypes: [FilterType] {
+        get { bandValues.filterTypes }
+        set { bandValues.filterTypes = newValue }
+    }
+    var currentFrequencies: [Float] {
+        get { bandValues.frequencies }
+        set { bandValues.frequencies = newValue }
+    }
+    var currentPreampDb: Float {
+        get { bandValues.preampDb }
+        set { bandValues.preampDb = newValue }
+    }
+    var currentLimiterEnabled: Bool {
+        get { bandValues.limiterEnabled }
+        set { bandValues.limiterEnabled = newValue }
+    }
+    var currentLimiterThresholdDb: Float {
+        get { bandValues.limiterThresholdDb }
+        set { bandValues.limiterThresholdDb = newValue }
+    }
+
+    /// Explicit per-band enabled state (preserved from loaded presets).
+    private(set) var currentBandEnabled: [Bool] = Array(repeating: false, count: 10)
 
     // Focus mode state
     @Published var focusedBandIndex: Int? = nil   // nil = no focus, 0-9 = band, 10 = preamp
@@ -48,28 +81,20 @@ class PresetManager: ObservableObject {
     // Cached computed values (updated when presets change)
     private(set) var allPresets: [EQPreset] = []
     private(set) var userPresetIDs: Set<EQPreset.ID> = []
+    private var userPresetURLs: [EQPreset.ID: URL] = [:]
 
     private let userPresetsURL: URL
-    private let standardFrequencies: [Float] = [
-        32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
-    ]
+    private let store: PresetStore
 
-    // Timers
+    // Coalesced audio write timer
     private var audioApplyTimer: Timer?
+    private var hasPendingAudioApply = false
 
     private init() {
-        // Get user presets directory
-        let appSupport = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first!
-
-        userPresetsURL =
-            appSupport
-            .appendingPathComponent("Radioform")
+        userPresetsURL = PresetPaths.applicationSupportDirectory()
             .appendingPathComponent("Presets")
+        store = PresetStore(directoryURL: userPresetsURL)
 
-        // Create directory if needed
         try? FileManager.default.createDirectory(
             at: userPresetsURL,
             withIntermediateDirectories: true
@@ -77,12 +102,13 @@ class PresetManager: ObservableObject {
 
         loadAllPresets()
 
-        // Load current preset from IPC
-        let loadedPreset = IPCController.shared.getCurrentPreset()
-
-        // Apply the loaded preset (ensures UI sync), or default to "Flat"
-        if let preset = loadedPreset {
-            applyPreset(preset)
+        if let saved = IPCController.shared.getCurrentPreset() {
+            let restored = PresetSelection.restore(saved, from: allPresets)
+            applyPreset(restored.preset)
+            if restored.isUnsaved {
+                currentPreset = nil
+                isCustomPreset = true
+            }
         } else if let flatPreset = bundledPresets.first(where: { $0.name == "Flat" }) {
             applyPreset(flatPreset)
         }
@@ -91,160 +117,64 @@ class PresetManager: ObservableObject {
     /// Load all presets (bundled + user)
     func loadAllPresets() {
         bundledPresets = loadBundledPresets()
-        userPresets = loadUserPresets()
-        // Update cached values
+        let records = store.loadUserPresets()
+        userPresets = records.map { $0.preset }
+        userPresetURLs = Dictionary(uniqueKeysWithValues: records.map { ($0.preset.id, $0.url) })
         allPresets = bundledPresets + userPresets
         userPresetIDs = Set(userPresets.map { $0.id })
     }
 
-    /// Load bundled presets from app Resources
+    /// Load bundled presets from app Resources or a repository checkout.
     private func loadBundledPresets() -> [EQPreset] {
-        var presetsPath: String?
+        let fm = FileManager.default
+        var candidates: [URL] = []
 
-        // Debug info
-        print("[PresetManager] Looking for bundled presets...")
-        print("[PresetManager] Bundle.main.resourcePath: \(Bundle.main.resourcePath ?? "nil")")
-        print("[PresetManager] Bundle.main.executablePath: \(Bundle.main.executablePath ?? "nil")")
-        print("[PresetManager] CWD: \(FileManager.default.currentDirectoryPath)")
-
-        // Try bundle resources first (production)
         if let resourcePath = Bundle.main.resourcePath {
-            let bundlePath = (resourcePath as NSString).appendingPathComponent("Presets")
-            print("[PresetManager] Trying bundle path: \(bundlePath)")
-            if FileManager.default.fileExists(atPath: bundlePath) {
-                presetsPath = bundlePath
-                print("[PresetManager] Found at bundle path")
-            }
+            candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("Presets"))
+            candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("Resources/Presets"))
+        }
+        if let resourceBundleURL = Bundle.main.url(forResource: "RadioformApp_RadioformApp", withExtension: "bundle"),
+           let resourceBundle = Bundle(url: resourceBundleURL),
+           let resourcePath = resourceBundle.resourceURL?.path {
+            candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("Presets"))
+            candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("Resources/Presets"))
+        }
+        if let found = PathDiscovery.findResourceUpward(
+            relativePaths: [
+                "apps/mac/RadioformApp/Sources/Resources/Presets",
+                "Sources/Resources/Presets"
+            ],
+            executableURL: Bundle.main.executableURL,
+            cwdDirectory: FileManager.default.currentDirectoryPath
+        ) {
+            candidates.append(found)
         }
 
-        // Fall back to source directory (development - swift build)
-        if presetsPath == nil {
-            if let executablePath = Bundle.main.executablePath {
-                let executableDir = (executablePath as NSString).deletingLastPathComponent
-
-                // For .build/debug/RadioformApp -> Sources/Resources/Presets
-                let debugPath = (executableDir as NSString).appendingPathComponent(
-                    "../../Sources/Resources/Presets")
-                let normalizedDebugPath = (debugPath as NSString).standardizingPath
-                print("[PresetManager] Trying debug path: \(normalizedDebugPath)")
-                if FileManager.default.fileExists(atPath: normalizedDebugPath) {
-                    presetsPath = normalizedDebugPath
-                    print("[PresetManager] Found at debug path")
-                }
-            }
-        }
-
-        // Try finding based on current working directory
-        if presetsPath == nil {
-            let cwd = FileManager.default.currentDirectoryPath
-            let possiblePaths = [
-                "\(cwd)/Sources/Resources/Presets",
-                "\(cwd)/apps/mac/RadioformApp/Sources/Resources/Presets",
-                // Add home directory fallback for when launched from various locations
-                NSString(string: "~/radioform/apps/mac/RadioformApp/Sources/Resources/Presets")
-                    .expandingTildeInPath,
-                NSString(string: "~/radioform/apps/mac/RadioformApp/Sources/Resources/Presets")
-                    .expandingTildeInPath,
-            ]
-            for path in possiblePaths {
-                print("[PresetManager] Trying CWD path: \(path)")
-                if FileManager.default.fileExists(atPath: path) {
-                    presetsPath = path
-                    print("[PresetManager] Found at CWD path")
-                    break
-                }
-            }
-        }
-
-        guard let finalPath = presetsPath else {
+        guard let finalURL = candidates.first(where: { fm.fileExists(atPath: $0.path) }) else {
             print("[PresetManager] ERROR: Presets directory not found anywhere!")
             return []
         }
 
-        print("[PresetManager] Loading presets from: \(finalPath)")
-
-        let fileManager = FileManager.default
-        guard let files = try? fileManager.contentsOfDirectory(atPath: finalPath) else {
+        guard let files = try? fm.contentsOfDirectory(at: finalURL, includingPropertiesForKeys: nil) else {
             print("[PresetManager] ERROR: Failed to read presets directory")
             return []
         }
 
-        let jsonFiles = files.filter { $0.hasSuffix(".json") }
-        print("[PresetManager] Found \(jsonFiles.count) JSON files: \(jsonFiles)")
-
-        let presets =
-            jsonFiles
-            .compactMap { filename -> EQPreset? in
-                let url = URL(fileURLWithPath: finalPath).appendingPathComponent(filename)
+        let presets: [EQPreset] = files
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .compactMap { url in
                 do {
-                    return try loadPreset(from: url)
+                    let data = try Data(contentsOf: url)
+                    return try PresetJSONCodec.decodePreset(data)
                 } catch {
-                    print("[PresetManager] ERROR: Failed to load \(filename): \(error)")
+                    print("[PresetManager] ERROR: Failed to load \(url.lastPathComponent): \(error)")
                     return nil
                 }
             }
             .sorted { $0.name < $1.name }
 
-        print(
-            "[PresetManager] Loaded \(presets.count) bundled presets: \(presets.map { $0.name })")
+        print("[PresetManager] Loaded \(presets.count) bundled presets: \(presets.map { $0.name })")
         return presets
-    }
-
-    /// Load user presets from Application Support
-    private func loadUserPresets() -> [EQPreset] {
-        print("[PresetManager] Loading user presets from: \(userPresetsURL.path)")
-
-        guard
-            let files = try? FileManager.default.contentsOfDirectory(
-                at: userPresetsURL,
-                includingPropertiesForKeys: nil
-            )
-        else {
-            print("[PresetManager] No user presets directory or empty")
-            return []
-        }
-
-        let presets =
-            files
-            .filter { $0.pathExtension == "json" }
-            .compactMap { try? loadPreset(from: $0) }
-            .sorted { $0.name < $1.name }
-
-        print("[PresetManager] Loaded \(presets.count) user presets: \(presets.map { $0.name })")
-        return presets
-    }
-
-    /// Load preset from file
-    private func loadPreset(from url: URL) throws -> EQPreset {
-        let data = try Data(contentsOf: url)
-        let decoder = JSONDecoder()
-        return try decoder.decode(EQPreset.self, from: data)
-    }
-
-    /// Save user preset
-    func savePreset(_ preset: EQPreset) throws {
-        guard preset.isValid() else {
-            throw PresetError.invalidPreset
-        }
-
-        let filename = sanitizeFilename(preset.name) + ".json"
-        let url = userPresetsURL.appendingPathComponent(filename)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(preset)
-        try data.write(to: url, options: .atomic)
-
-        loadAllPresets()
-    }
-
-    /// Delete user preset
-    func deletePreset(_ preset: EQPreset) throws {
-        let filename = sanitizeFilename(preset.name) + ".json"
-        let url = userPresetsURL.appendingPathComponent(filename)
-        try FileManager.default.removeItem(at: url)
-
-        loadAllPresets()
     }
 
     /// Map preset bands to standard 10-band UI frequencies
@@ -252,19 +182,28 @@ class PresetManager: ObservableObject {
         var gains: [Float] = Array(repeating: 0, count: 10)
         var qFactors: [Float] = Array(repeating: 1.0, count: 10)
         var filterTypes: [FilterType] = Array(repeating: .peak, count: 10)
-        var frequencies: [Float] = standardFrequencies
+        var frequencies: [Float] = EQPreset.standardFrequencies
+        var enabled: [Bool] = Array(repeating: false, count: 10)
         var warnings: [String] = []
 
         // If preset has exactly 10 bands, use them directly by index (preserves custom frequencies)
-        if preset.bands.count == 10 {
-            for i in 0..<10 {
+        if preset.bands.count == EQPreset.bandCount {
+            for i in 0..<EQPreset.bandCount {
                 let band = preset.bands[i]
-                gains[i] = band.enabled ? band.gainDb : 0
+                gains[i] = band.gainDb
                 qFactors[i] = band.qFactor
                 filterTypes[i] = band.filterType
                 frequencies[i] = band.frequencyHz
+                enabled[i] = band.enabled
             }
-            return MappedBandResult(gains: gains, qFactors: qFactors, filterTypes: filterTypes, frequencies: frequencies, warnings: warnings)
+            return MappedBandResult(
+                gains: gains,
+                qFactors: qFactors,
+                filterTypes: filterTypes,
+                frequencies: frequencies,
+                enabled: enabled,
+                warnings: warnings
+            )
         }
 
         // For presets with fewer bands, use log-distance matching to map to standard slots
@@ -276,19 +215,20 @@ class PresetManager: ObservableObject {
 
         let allBands = preset.bands.enumerated().map { ($0.offset, $0.element) }
 
-        for i in 0..<10 {
-            let targetFreq = standardFrequencies[i]
-
+        for i in 0..<EQPreset.bandCount {
+            let targetFreq = EQPreset.standardFrequencies[i]
             var bestMatch: (index: Int, band: EQBand, distance: Float)?
 
             for (presetIdx, band) in allBands {
                 if usedBandIndices.contains(presetIdx) {
                     continue
                 }
-
                 let distance = logDistance(band.frequencyHz, targetFreq)
-
-                if bestMatch == nil || distance < bestMatch!.distance {
+                if let currentBest = bestMatch {
+                    if distance < currentBest.distance {
+                        bestMatch = (presetIdx, band, distance)
+                    }
+                } else {
                     bestMatch = (presetIdx, band, distance)
                 }
             }
@@ -298,10 +238,11 @@ class PresetManager: ObservableObject {
                 let maxLogDistance = maxToleranceOctaves * log10(2)
 
                 if match.distance <= maxLogDistance {
-                    gains[i] = match.band.enabled ? match.band.gainDb : 0
+                    gains[i] = match.band.gainDb
                     qFactors[i] = match.band.qFactor
                     filterTypes[i] = match.band.filterType
                     frequencies[i] = match.band.frequencyHz
+                    enabled[i] = match.band.enabled
                     usedBandIndices.insert(match.index)
                 } else {
                     let octaveDiff = match.distance / log10(2)
@@ -321,116 +262,117 @@ class PresetManager: ObservableObject {
             }
         }
 
-        return MappedBandResult(gains: gains, qFactors: qFactors, filterTypes: filterTypes, frequencies: frequencies, warnings: warnings)
+        return MappedBandResult(
+            gains: gains,
+            qFactors: qFactors,
+            filterTypes: filterTypes,
+            frequencies: frequencies,
+            enabled: enabled,
+            warnings: warnings
+        )
     }
 
     /// Apply preset via IPC
     func applyPreset(_ preset: EQPreset) {
+        let safe = preset.sanitized()
+
+        audioApplyTimer?.invalidate()
+        audioApplyTimer = nil
+        hasPendingAudioApply = false
+
         do {
-            try IPCController.shared.applyPreset(preset)
-            currentPreset = preset
-
-            // Reset custom preset state
-            isCustomPreset = false
-            isEditingPresetName = false
-
-            // Update all tracked state from preset
-            let result = mapPresetToStandardBands(preset)
-            currentBands = result.gains
-            currentQFactors = result.qFactors
-            currentFilterTypes = result.filterTypes
-            currentFrequencies = result.frequencies
-            currentPreampDb = preset.preampDb
-            currentLimiterEnabled = preset.limiterEnabled
-            currentLimiterThresholdDb = preset.limiterThresholdDb
-
-            // Log any mapping issues
-            if !result.warnings.isEmpty {
-                print("[PresetManager] Preset '\(preset.name)' mapping warnings:")
-                for warning in result.warnings {
-                    print("  - \(warning)")
-                }
-            }
+            try IPCController.shared.applyPreset(safe)
         } catch {
             print("Failed to apply preset: \(error)")
+            lastErrorMessage = error.localizedDescription
+        }
+
+        currentPreset = safe
+        isEnabled = !safe.bypass
+
+        // Reset custom preset state
+        isCustomPreset = false
+        isEditingPresetName = false
+
+        // Update all tracked state from preset
+        let result = mapPresetToStandardBands(safe)
+        bandValues.gains = result.gains
+        bandValues.qFactors = result.qFactors
+        bandValues.filterTypes = result.filterTypes
+        bandValues.frequencies = result.frequencies
+        bandValues.preampDb = safe.preampDb
+        bandValues.limiterEnabled = safe.limiterEnabled
+        bandValues.limiterThresholdDb = safe.limiterThresholdDb
+        currentBandEnabled = result.enabled
+
+        if !result.warnings.isEmpty {
+            print("[PresetManager] Preset '\(safe.name)' mapping warnings:")
+            for warning in result.warnings {
+                print("  - \(warning)")
+            }
         }
     }
 
-    /// Update a single band and apply immediately (batched to avoid multiple redraws)
+    /// Update a single band and apply after a short coalescing delay.
     func updateBand(index: Int, gainDb: Float) {
-        guard index >= 0 && index < 10 else { return }
-
-        // Update band value without triggering @Published (direct array mutation)
-        // We'll manually notify once at the end
-        let needsCustomUpdate = !isCustomPreset && isEnabled
-        let needsPresetClear = currentPreset != nil && isEnabled
-
-        // Batch all state changes together
-        currentBands[index] = gainDb
-
-        // Only update these if needed (avoids redundant publishes during drag)
-        if needsPresetClear {
-            currentPreset = nil
-        }
-        if needsCustomUpdate {
-            isCustomPreset = true
+        guard index >= 0 && index < EQPreset.bandCount else { return }
+        let clamped = min(max(gainDb, -12.0), 12.0)
+        bandValues.gains[index] = clamped
+        if abs(clamped) > 0.01 {
+            currentBandEnabled[index] = true
         }
 
-        // Reset inactivity timer if this band is focused
-        if focusedBandIndex != nil {
-            resetInactivityTimer()
+        if isEnabled {
+            markCustomIfNeeded()
         }
-
-        // Apply to audio (doesn't trigger UI updates)
         applyCurrentStateToAudio()
     }
 
-    /// Round dB level to 1 decimal place (reflecting how dB values are formatted in the UI)
+    /// Round dB level to 1 decimal place
     private func roundDb(_ db: Float) -> Float { (db * 10).rounded() / 10 }
 
-    /// Apply current state to audio, throttled to prevent IPC flooding during rapid updates
+    /// Build the host preset representing current live state.
+    private func buildCurrentPreset() -> EQPreset {
+        return PresetBuilder.makePreset(
+            name: currentPreset?.name ?? Self.customPresetName,
+            gains: currentBands.map { roundDb($0) },
+            qFactors: currentQFactors,
+            filterTypes: currentFilterTypes,
+            frequencies: currentFrequencies,
+            bandEnabled: currentBandEnabled,
+            preampDb: currentPreampDb,
+            limiterEnabled: currentLimiterEnabled,
+            limiterThresholdDb: currentLimiterThresholdDb,
+            bypass: !isEnabled
+        )
+    }
+
+    /// Apply current state to audio, coalesced with a ~40 ms trailing timer in common run loop mode.
     private func applyCurrentStateToAudio() {
-        // Throttle: coalesce rapid calls (drag, scroll) into one IPC write per ~30ms
+        hasPendingAudioApply = true
         audioApplyTimer?.invalidate()
-        audioApplyTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.04, repeats: false) { [weak self] _ in
             self?.doApplyCurrentStateToAudio()
         }
+        audioApplyTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func doApplyCurrentStateToAudio() {
-        let enabled = isEnabled
-        let bands = currentFrequencies.enumerated().map { index, frequency in
-            let gain = enabled ? currentBands[index] : 0.0
-            return EQBand(
-                frequencyHz: frequency,
-                gainDb: roundDb(gain),
-                qFactor: currentQFactors[index],
-                filterType: currentFilterTypes[index],
-                enabled: abs(gain) > 0.01
-            )
-        }
+        audioApplyTimer = nil
+        hasPendingAudioApply = false
 
-        // When disabled, force neutral global settings to ensure a true bypass.
-        let preampDb = enabled ? currentPreampDb : 0.0
-        let limiterEnabled = enabled ? currentLimiterEnabled : false
-        let limiterThresholdDb = enabled ? currentLimiterThresholdDb : 0.0
-
-        let customPreset = EQPreset(
-            name: "Custom",
-            bands: bands,
-            preampDb: preampDb,
-            limiterEnabled: limiterEnabled,
-            limiterThresholdDb: limiterThresholdDb
-        )
-
+        // Keep the real band/preamp/limiter data when disabled; bypass tells the host to pass through.
+        let preset = buildCurrentPreset()
         do {
-            try IPCController.shared.applyPreset(customPreset)
+            try IPCController.shared.applyPreset(preset)
         } catch {
             print("Failed to apply current state: \(error)")
+            lastErrorMessage = error.localizedDescription
         }
     }
 
-    /// Apply current state (either enabled with current bands, or disabled with all zeros)
+    /// Apply current state (preserving band data; bypass flag reflects enabled state)
     func applyCurrentState() {
         if isEnabled {
             currentPreset = nil
@@ -445,32 +387,57 @@ class PresetManager: ObservableObject {
         applyCurrentState()
     }
 
+    /// Synchronously flush any pending trailing write (called on termination).
+    func flushPendingAudioApply() {
+        audioApplyTimer?.invalidate()
+        audioApplyTimer = nil
+
+        if hasPendingAudioApply {
+            hasPendingAudioApply = false
+            let preset = buildCurrentPreset()
+            do {
+                try IPCController.shared.applyPresetAndFlush(preset)
+            } catch {
+                print("Failed to flush current state: \(error)")
+            }
+        }
+        IPCController.shared.flush()
+    }
+
     // MARK: - Band Advanced Settings
 
     /// Update Q factor for a specific band
     func updateBandQ(index: Int, qFactor: Float) {
-        guard index >= 0 && index < 10 else { return }
-        currentQFactors[index] = max(0.1, min(10.0, qFactor))
+        guard index >= 0 && index < EQPreset.bandCount else { return }
+        bandValues.qFactors[index] = max(0.1, min(10.0, qFactor))
+        enableIfGainIndependent(index)
         markCustomIfNeeded()
-        resetInactivityTimer()
         applyCurrentStateToAudio()
     }
 
-    /// Update filter type for a specific band
+    /// Pass, notch and band-pass filters have no gain slider movement to switch them on,
+    /// so choosing or adjusting one enables its band.
+    private func enableIfGainIndependent(_ index: Int) {
+        if bandValues.filterTypes[index].isGainIndependent {
+            currentBandEnabled[index] = true
+        }
+    }
+
+    /// Update filter type for a specific band.
     func updateBandFilterType(index: Int, filterType: FilterType) {
-        guard index >= 0 && index < 10 else { return }
-        currentFilterTypes[index] = filterType
+        guard index >= 0 && index < EQPreset.bandCount else { return }
+        bandValues.filterTypes[index] = filterType
+        enableIfGainIndependent(index)
         markCustomIfNeeded()
-        resetInactivityTimer()
         applyCurrentStateToAudio()
     }
 
     /// Update frequency for a specific band
     func updateBandFrequency(index: Int, frequencyHz: Float) {
-        guard index >= 0 && index < 10 else { return }
-        currentFrequencies[index] = max(20, min(20000, frequencyHz))
+        guard index >= 0 && index < EQPreset.bandCount else { return }
+        bandValues.frequencies[index] = max(20, min(20000, frequencyHz))
+        enableIfGainIndependent(index)
         markCustomIfNeeded()
-        resetInactivityTimer()
         applyCurrentStateToAudio()
     }
 
@@ -478,27 +445,22 @@ class PresetManager: ObservableObject {
 
     /// Update preamp gain
     func updatePreamp(gainDb: Float) {
-        currentPreampDb = max(-12.0, min(12.0, gainDb))
+        bandValues.preampDb = max(-12.0, min(12.0, gainDb))
         markCustomIfNeeded()
-        if focusedBandIndex != nil {
-            resetInactivityTimer()
-        }
         applyCurrentStateToAudio()
     }
 
     /// Update limiter enabled state
     func updateLimiterEnabled(_ enabled: Bool) {
-        currentLimiterEnabled = enabled
+        bandValues.limiterEnabled = enabled
         markCustomIfNeeded()
-        resetInactivityTimer()
         applyCurrentStateToAudio()
     }
 
     /// Update limiter threshold
     func updateLimiterThreshold(db: Float) {
-        currentLimiterThresholdDb = max(-6.0, min(0.0, db))
+        bandValues.limiterThresholdDb = max(-6.0, min(0.0, db))
         markCustomIfNeeded()
-        resetInactivityTimer()
         applyCurrentStateToAudio()
     }
 
@@ -506,35 +468,13 @@ class PresetManager: ObservableObject {
 
     /// Toggle focus on a band (double-click behavior)
     func toggleFocusedBand(_ index: Int) {
-        if focusedBandIndex == index {
-            focusedBandIndex = nil
-            cancelInactivityTimer()
-        } else {
-            focusedBandIndex = index
-            resetInactivityTimer()
-        }
+        focusedBandIndex = focusedBandIndex == index ? nil : index
     }
 
     /// Set focused band directly (used for unfocusing on empty space click)
     func setFocusedBand(_ index: Int?) {
         focusedBandIndex = index
-        if index != nil {
-            resetInactivityTimer()
-        } else {
-            cancelInactivityTimer()
-        }
     }
-
-    /// Reset the inactivity timer (no-op, timeout removed)
-    func resetInactivityTimer() {
-        // No timeout - band stays focused until user clicks elsewhere
-    }
-
-    /// Cancel the inactivity timer (no-op, timeout removed)
-    func cancelInactivityTimer() {
-        // No timeout to cancel
-    }
-
 
     // MARK: - Custom Preset Management
 
@@ -550,87 +490,52 @@ class PresetManager: ObservableObject {
 
     /// Validate preset name for saving
     func validatePresetName(_ name: String) -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-
-        // Check not empty
-        guard !trimmed.isEmpty else { return false }
-
-        // Check not too long
-        guard trimmed.count <= 64 else { return false }
-
-        // Check not reserved name
-        guard trimmed != Self.customPresetName else { return false }
-
-        return true
+        return PresetValidation.isValidPresetName(name)
     }
 
-    /// Generate a unique preset name by appending numbers if needed
+    /// Generate a unique preset name avoiding name and filename collisions, <= 63 UTF-8 bytes.
     func generateUniqueName(_ baseName: String) -> String {
         let allPresetNames = Set((bundledPresets + userPresets).map { $0.name })
-
-        // If name doesn't exist, return as-is
-        if !allPresetNames.contains(baseName) {
-            return baseName
+        var existingFilenames = Set(userPresetURLs.values.map { $0.lastPathComponent })
+        if let diskNames = try? FileManager.default.contentsOfDirectory(atPath: userPresetsURL.path) {
+            existingFilenames.formUnion(diskNames)
         }
 
-        // Find next available number
-        var counter = 2
-        var candidateName = "\(baseName) \(counter)"
-
-        while allPresetNames.contains(candidateName) {
-            counter += 1
-            candidateName = "\(baseName) \(counter)"
+        return PresetValidation.uniqueName(baseName: baseName) { candidate in
+            if allPresetNames.contains(candidate) { return true }
+            return existingFilenames.contains(PresetStore.filename(forName: candidate))
         }
-
-        return candidateName
     }
 
-    /// Save current EQ state as a custom preset
+    /// Save current EQ state as a custom preset.
+    /// Leaves editing-mode lifecycle to the view so "Saved" feedback can be shown.
     @MainActor
     func saveCustomPreset(name: String) async throws {
-        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Validate
         guard validatePresetName(trimmedName) else {
             throw PresetError.invalidPreset
         }
 
-        // Generate unique name if needed
         let finalName = generateUniqueName(trimmedName)
+        var newPreset = buildCurrentPreset()
+        newPreset.name = finalName
+        newPreset.bypass = false
 
-        // Build preset from current bands (preserving advanced settings)
-        let bands: [EQBand] = currentFrequencies.enumerated().map { index, frequency in
-            let gain = currentBands[index]
-            return EQBand(
-                frequencyHz: frequency,
-                gainDb: gain,
-                qFactor: currentQFactors[index],
-                filterType: currentFilterTypes[index],
-                enabled: abs(gain) > 0.01
-            )
-        }
+        _ = try store.save(newPreset)
+        loadAllPresets()
 
-        let newPreset = EQPreset(
-            name: finalName,
-            bands: bands,
-            preampDb: currentPreampDb,
-            limiterEnabled: currentLimiterEnabled,
-            limiterThresholdDb: currentLimiterThresholdDb
-        )
-
-        // Save to disk (this reloads all presets, creating new instances)
-        try savePreset(newPreset)
-
-        // Find the newly loaded version of the preset from userPresets
-        // (savePreset reloads all presets with new UUIDs, so we need to find by name)
         if let reloadedPreset = userPresets.first(where: { $0.name == finalName }) {
             currentPreset = reloadedPreset
         } else {
-            currentPreset = newPreset  // Fallback (shouldn't happen)
+            currentPreset = newPreset
         }
 
         isCustomPreset = false
-        isEditingPresetName = false
+        lastErrorMessage = nil
+        // preset.json still holds the unsaved name; rewrite it so the next launch
+        // shows this preset as selected.
+        applyCurrentStateToAudio()
     }
 
     /// Cancel editing mode
@@ -638,16 +543,22 @@ class PresetManager: ObservableObject {
         isEditingPresetName = false
     }
 
-    /// Sanitize filename (remove invalid characters)
-    private func sanitizeFilename(_ name: String) -> String {
-        var safe = name.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .replacingOccurrences(of: "\\", with: "-")
-
-        if safe.count > 64 {
-            safe = String(safe.prefix(64))
+    /// Delete a user preset by its remembered source URL.
+    func deletePreset(_ preset: EQPreset) throws {
+        guard let url = userPresetURLs[preset.id] else {
+            throw PresetError.invalidPreset
         }
+        try store.delete(at: url)
+        lastErrorMessage = nil
+        loadAllPresets()
 
-        return safe.trimmingCharacters(in: .whitespaces)
+        // Reloading gives every preset a new id; keep the selection pointing at a live one.
+        guard let current = currentPreset else { return }
+        if current.id != preset.id, let reloaded = allPresets.first(where: { $0.name == current.name }) {
+            currentPreset = reloaded
+        } else {
+            currentPreset = nil
+            isCustomPreset = true
+        }
     }
 }

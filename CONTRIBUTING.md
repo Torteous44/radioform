@@ -57,7 +57,7 @@ make clean
 # Reset onboarding and uninstall driver
 make reset
 
-# Run DSP tests
+# Run all test suites (DSP, driver, host, app)
 make test
 
 # See all available commands
@@ -107,6 +107,18 @@ fix: resolve device switching crash on USB disconnect
 perf: optimize ring buffer read operations
 docs: update installation instructions
 ```
+
+## Releases
+
+Official signed and notarized releases are built and published by the GitHub Actions
+Release workflow (`.github/workflows/release.yml`) when a `v*` tag is pushed. The
+workflow runs the full test suite before signing. `make release` / `make full-release`
+are local development shortcuts only.
+
+If you change the C headers under `packages/driver/include` or `packages/dsp/include`,
+note that SwiftPM does not notice header changes through the symlinks used by
+`packages/host`; `make build` and `make test` detect this and clear the host build cache
+automatically.
 
 ## Opening a Pull Request
 

@@ -2,7 +2,7 @@
 
 A CoreAudio HAL (Hardware Abstraction Layer) plugin for macOS that creates virtual proxy output devices. When an app sends audio to a proxy device, the driver writes it into shared memory. The host process reads from shared memory, runs DSP, and renders to the real hardware device.
 
-The driver runs inside `coreaudiod` (not as a standalone process). When installed at `/Library/Audio/Plug-Ins/HAL/RadioformDriver.driver`, macOS loads it as a system audio plugin.
+The driver is loaded by `coreaudiod` and runs as user `_coreaudiod` in its own helper process (`Core Audio Driver (RadioformDriver.driver)`). When installed at `/Library/Audio/Plug-Ins/HAL/RadioformDriver.driver`, macOS loads it as a system audio plugin.
 
 ## How it works
 
@@ -22,7 +22,7 @@ Application audio
 |                          |
 | OnWriteMixedOutput()     |
 | - format conversion      |
-| - sample rate conversion |
+| - drift-compensating SRC|
 | - ring buffer write      |
 +-----------+--------------+
             | shared memory (mmap)
@@ -40,17 +40,15 @@ Application audio
 
 | File | Purpose |
 |---|---|
-| `src/Plugin.cpp` | Driver runtime logic: plugin factory, device creation/removal, IO handling, health checks |
-| `include/RFSharedAudio.h` | Shared memory protocol and ring buffer helpers |
+| `src/Plugin.cpp` | Plugin factory, proxy device lifecycle, IO handler, monitor thread |
+| `src/DriverWritePath.h` | Realtime write path: format conversion, timestamp gap/overlap handling, drift controller, resampling, ring write |
+| `src/SincResampler.h` | Streaming 32-tap Kaiser-windowed sinc resampler (bit-transparent at ratio 1.0) |
+| `src/ShmConnection.h` | Control-file parsing, file security checks, validated shared-memory mappings |
+| `include/RFSharedAudio.h` | Shared memory protocol and SPSC ring helpers (**single canonical copy**; the host's `Sources/CRadioformAudio/include/RFSharedAudio.h` is a symlink to it) |
+| `tests/` | Standalone unit tests for the above (no libASPL needed) |
 | `CMakeLists.txt` | Build config for `RadioformDriver.driver` |
 | `Info.plist` | Bundle metadata, factory UUID, bundle identifier (`com.radioform.driver`) |
-| `install.sh` | Installs `build/RadioformDriver.driver` to `/Library/Audio/Plug-Ins/HAL/` |
-| `uninstall.sh` | Removes the installed driver bundle |
-| `VERSION` | Driver version (`2.0.8`) |
 | `vendor/libASPL/` | Third-party C++ wrapper around CoreAudio HAL plugin APIs |
-
-`include/RFSharedAudio.h` is intentionally kept in sync with:
-`packages/host/Sources/CRadioformAudio/include/RFSharedAudio.h`
 
 ## Entry point
 
@@ -60,151 +58,72 @@ extern "C" void* RadioformDriverPluginFactory(CFAllocatorRef allocator, CFUUIDRe
 
 If `typeUUID` matches `kAudioServerPlugInTypeUUID`, this function lazily creates global driver state and returns the plugin reference. The factory UUID is `B3F04000-8F04-4F84-A72E-B2D4F8E6F1DA` (declared in `Info.plist`).
 
-## Device lifecycle
+## Threads
 
-The driver does not hardcode proxy devices. It reconciles desired devices from a host-written control file.
+| Thread | Work | Rules |
+|---|---|---|
+| HAL IO thread | `OnWriteMixedOutput()` | Realtime: `try_lock` only (drops one buffer if a reconnect is in progress), no allocation, no logging, no syscalls |
+| HAL control threads | `OnStartIO()` / `OnStopIO()` | Never sleep. StartIO tries to connect once and always succeeds; if the host isn't reachable yet the monitor thread retries and the device outputs silence meanwhile |
+| Monitor thread | `MonitorLoop()` | Every 100 ms: maintain connections for devices with active IO (reconnect when the shared-memory file is replaced, e.g. after a host restart — detected by inode). Every 1 s: `SyncDevices()`. Every 30 s: stats via `os_log` |
+
+## Device lifecycle
 
 ### Control file: `/tmp/radioform-devices.txt`
 
-Format per line:
+One device per line: `DeviceName|DeviceUID`. The UID is everything after the **last** `|`, so device names may contain `|`.
 
-```
-DeviceName|DeviceUID
-```
+`SyncDevices()` (1 Hz):
 
-`MonitorControlFile()` calls `SyncDevices()` every ~1 second (10x 100ms sleeps).
+- Adds a proxy when the UID is listed, the host heartbeat for that UID is fresh and the UID is not in the 5 s re-add cooldown.
+- Removes a proxy when the UID is no longer listed or its heartbeat is stale (no change for 5 s).
 
-`SyncDevices()` behavior:
+### Proxy device
 
-- Add proxy device when UID exists in control file, heartbeat for that UID is fresh, and UID is not in cooldown.
-- Remove proxy device when UID is no longer desired (missing from file or heartbeat stale).
-- Enforce a 10-second cooldown (`DEVICE_COOLDOWN_SEC`) after removal to prevent rapid add/remove cycling.
+- Name `"<OriginalName> (Radioform)"`, UID `"<OriginalUID>-radioform"`, manufacturer `Radioform`
+- 48 kHz, 2 channels, mixing enabled, presentation latency 512 frames, safety offset 128 frames
+- `RadioformDevice` overrides `GetZeroTimeStamp` to compute elapsed periods from an anchor (keeps the clock monotonic even when the HAL polls late)
 
-### Proxy device creation
+## Security model
 
-`CreateProxyDevice()` creates one output-only proxy device with:
+The driver runs as `_coreaudiod`; the host runs as the logged-in user.
 
-- Name: `"<OriginalName> (Radioform)"`
-- UID: `"<OriginalUID>-radioform"`
-- Manufacturer: `"Radioform"`
-- Default format: 48 kHz, 2 channels
-- Mixing enabled
-- Stream controls via `AddStreamWithControlsAsync(aspl::Direction::Output)`
-- IO/control callbacks handled by `UniversalAudioHandler`
+- **Control file** must be a regular file (opened with `O_NOFOLLOW`) that is not writable by group/other. Its owner becomes the expected owner of all shared-memory files.
+- **Shared-memory files** (`/tmp/radioform-<sanitized-uid>`, `:`/`/`/space → `_`) must be regular files owned by that user with **no group/other permission bits**. The host grants `_coreaudiod` read/write with an ACL entry, so other local users cannot read the audio stream or tamper with the ring.
+- Headers are validated against the real file size (`rf_shared_audio_validate`) and the geometry is snapshotted into an `RFRing` (`rf_ring_attach`). Ring I/O only uses the snapshot, so a corrupt or hostile header cannot cause out-of-bounds access in the driver process.
+- Heartbeat probing (`HostHeartbeatFresh`) reads the header with `pread` instead of mapping the file.
+- Residual risk: a process running as the same user as the host can still write garbage audio into the ring or truncate the file (which would crash only this driver's helper process). That user already controls the host.
 
-## Audio path
+## Audio path (`OnWriteMixedOutput` → `rf::WritePath::Write`)
 
-### OnStartIO
+1. Heartbeat (`rf_update_driver_heartbeat`).
+2. Validate the stream format (interleaved linear PCM: float32/float64, int16/int24/int32; 1–8 channels). Unsupported formats are counted and dropped.
+3. Timestamp continuity: gaps insert silence (≤ half a ring), overlaps skip frames.
+4. Drift control (`rf::DriftController`): keeps the ring ~50% full. Starts correcting beyond ±8% of capacity, stops within ±2%, max ±1500 ppm, slewed by ≤20 ppm per callback so corrections are inaudible.
+5. Resample with `rf::SincResampler` at `nominal_ratio * (1 + ppm·1e-6)`. The resampler is always in the path; at ratio 1.0 it is bit-transparent, so there are no path switches (which used to click). Measured SNR vs. analytic sine at ±1500 ppm: 91–108 dB for 1–18 kHz (the old linear interpolator: 7–56 dB).
+6. Large callbacks are processed in 1024-frame chunks into preallocated buffers.
+7. `rf_ring_write`: if the ring is full the **newest** frames are dropped and `overrun_count` is incremented. The producer never modifies `read_index` (strict SPSC).
 
-When the first client starts IO, the handler:
+On (re)connect the ring is primed with silence up to the 50% target so the host never starts empty.
 
-1. Opens `/tmp/radioform-<sanitized-uid>`
-2. Maps shared memory with `PROT_READ | PROT_WRITE` and `MAP_SHARED`
-3. Validates protocol version, sample rate, and channel count
-4. Sets `driver_connected = 1`
-5. Pre-allocates conversion buffers (`4096 * RF_MAX_CHANNELS` frames)
-6. Prefills half the ring with silence to reduce cold-start underruns
-7. Retries up to 15 times with exponential backoff (30ms base, capped growth) if connection is not ready
+Latency: ~50 ms ring target + 512 frames presentation latency + 128 frames safety offset ≈ 60 ms at 48 kHz, plus the output device's own buffering.
 
-IO clients are reference-counted; `OnStopIO` disconnects shared memory when the last client stops.
+## Shared memory layout (`RFSharedAudio`, protocol `0x00030000`)
 
-### OnWriteMixedOutput
+512-byte header (verified by static asserts), payload at offset 512. Producer- and consumer-owned fields live on separate 128-byte cache lines.
 
-This callback runs on the audio IO thread for each buffer. It:
+| Offset | Fields | Owner |
+|---|---|---|
+| 0 | `protocol_version`, `header_size` (512), `sample_rate`, `channels`, `format`, `bytes_per_sample`, `bytes_per_frame`, `ring_capacity_frames`, `ring_duration_ms`, capability flags, `creation_timestamp`, `format_change_counter` | host, immutable after init |
+| 128 | `write_index`, `total_frames_written`, `overrun_count`, `driver_heartbeat`, `driver_connected` | driver |
+| 256 | `read_index`, `total_frames_read`, `underrun_count`, `format_mismatch_count`, `host_heartbeat`, `host_connected` | host |
+| 384 | `_reserved[128]` | — |
+| 512 | `audio_data[]` (`ring_capacity_frames * bytes_per_frame`) | ring |
 
-1. Updates `driver_heartbeat` and `driver_connected` via `rf_update_driver_heartbeat()`
-2. Reads current stream `AudioStreamBasicDescription`
-3. Rebuilds conversion/resampler state on format changes (sample rate/channel count)
-4. Converts input to interleaved float32
-5. Compensates timestamp gaps/overlaps by prepending silence or skipping frames
-6. Applies linear-interpolation sample-rate conversion when needed
-7. Applies adaptive drift compensation around target ring fill
-8. Writes frames with `rf_ring_write()` and logs periodic stats every 30 seconds
+Example at 48 kHz, 2 channels, float32, 100 ms: `512 + 4800 * 2 * 4 = 38912` bytes.
 
-Implemented input conversion paths in `ConvertToFloat32Interleaved()`:
-
-- Float32 (interleaved and non-interleaved)
-- Signed Int16
-- Signed Int24 (packed 3-byte)
-- Signed Int32
-
-## Shared memory layout (`RFSharedAudio`)
-
-Defined in `include/RFSharedAudio.h`.
-In this build, `sizeof(RFSharedAudio)` is 264 bytes, and `audio_data[]` begins at offset 264.
-
-### Header fields
-
-| Offset | Field | Type | Description |
-|---|---|---|---|
-| 0 | `protocol_version` | `uint32_t` | `0x00020000` |
-| 4 | `header_size` | `uint32_t` | `sizeof(RFSharedAudio)` |
-| 8 | `sample_rate` | `uint32_t` | 44100, 48000, 88200, 96000, 176400, 192000 |
-| 12 | `channels` | `uint32_t` | 1-8 |
-| 16 | `format` | `uint32_t` | `RFAudioFormat` enum |
-| 20 | `bytes_per_sample` | `uint32_t` | Derived from format |
-| 24 | `bytes_per_frame` | `uint32_t` | `bytes_per_sample * channels` |
-| 28 | `ring_capacity_frames` | `uint32_t` | `sample_rate * duration_ms / 1000` |
-| 32 | `ring_duration_ms` | `uint32_t` | Default 100 (allowed 20-100) |
-| 36 | `driver_capabilities` | `uint32_t` | `RF_CAP_*` bitmask |
-| 40 | `host_capabilities` | `uint32_t` | `RF_CAP_*` bitmask |
-| 48 | `creation_timestamp` | `uint64_t` | Unix epoch seconds |
-| 56 | `format_change_counter` | `atomic uint64_t` | Format-change counter |
-| 64 | `write_index` | `atomic uint64_t` | Producer frame index |
-| 72 | `read_index` | `atomic uint64_t` | Consumer frame index |
-| 80 | `total_frames_written` | `atomic uint64_t` | Cumulative writes |
-| 88 | `total_frames_read` | `atomic uint64_t` | Cumulative reads |
-| 96 | `overrun_count` | `atomic uint64_t` | Overflow events |
-| 104 | `underrun_count` | `atomic uint64_t` | Underrun events |
-| 112 | `format_mismatch_count` | `atomic uint64_t` | Negotiation failures |
-| 120 | `driver_connected` | `atomic uint32_t` | Driver connection flag |
-| 124 | `host_connected` | `atomic uint32_t` | Host connection flag |
-| 128 | `driver_heartbeat` | `atomic uint64_t` | Driver heartbeat |
-| 136 | `host_heartbeat` | `atomic uint64_t` | Host heartbeat |
-| 144-263 | `_reserved` | `uint8_t[120]` | Future expansion |
-| 264+ | `audio_data[]` | `uint8_t[]` | `ring_capacity_frames * bytes_per_frame` bytes |
-
-### Total mapped size
-
-```
-sizeof(RFSharedAudio) + (ring_capacity_frames * channels * bytes_per_sample)
-```
-
-Example at 48 kHz, 2 channels, float32, 100 ms (in this build):
-`264 + (4800 * 2 * 4) = 38664` bytes.
-
-### Ring buffer behavior
-
-Single producer (driver) and single consumer (host), with monotonically increasing 64-bit indices.
-
-- Overflow (`used + write > capacity`): advance `read_index` and increment `overrun_count`
-- Underrun on host read: host emits silence and increments `underrun_count`
-
-`rf_ring_write()` accepts float32 input and stores samples in negotiated shared format. `rf_ring_read()` outputs float32 for host-side processing.
-
-## Health monitoring
-
-Current liveness checks are applied during proxy-device sync (not in the per-buffer IO callback path):
-
-- `HostHeartbeatFresh()` maps `/tmp/radioform-<uid>` read-only, tracks `host_heartbeat` changes, and treats heartbeat as stale after 5 seconds with no change.
-- `SyncDevices()` only keeps/adds devices with fresh heartbeat state; stale entries are skipped and existing stale devices are removed.
-
-`UniversalAudioHandler` also includes `IsHealthy()` and `AttemptRecovery()` helpers for shared-memory/file/ring validation, but they are not currently called from `OnWriteMixedOutput()`.
-
-## Heartbeat protocol
-
-- Driver calls `rf_update_driver_heartbeat()` on each `OnWriteMixedOutput` callback.
-- Host calls `rf_update_host_heartbeat()` on a timer (`DispatchSourceTimer` in host code, default 1s interval).
-
-A host heartbeat with no observed change for 5 seconds is treated as stale by `HostHeartbeatFresh()`.
+Ring API: `rf_ring_attach`, `rf_ring_write`, `rf_ring_write_silence`, `rf_ring_read`, `rf_ring_read_planar` (deinterleaves straight into a planar `AudioBufferList`), `rf_ring_used`. Indices are monotonically increasing 64-bit frame counters with acquire/release ordering.
 
 ## Building
-
-Requirements:
-
-- macOS (HAL driver target)
-- CMake >= 3.20
-- C++17 toolchain
 
 ```sh
 cd packages/driver
@@ -212,44 +131,29 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Output bundle: `build/RadioformDriver.driver`
+Output bundle: `build/RadioformDriver.driver`.
 
-Debug build (AddressSanitizer enabled by project flags):
-
-```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-```
-
-## Installing
+## Tests
 
 ```sh
-cd packages/driver
-./install.sh
-sudo killall coreaudiod
+cmake -S packages/driver/tests -B packages/driver/tests/build
+cmake --build packages/driver/tests/build -j
+ctest --test-dir packages/driver/tests/build --output-on-failure
+
+# Sanitizers
+cmake -S packages/driver/tests -B packages/driver/tests/build-asan -DRF_SANITIZE=address
+cmake -S packages/driver/tests -B packages/driver/tests/build-tsan -DRF_SANITIZE=thread
 ```
 
-Notes:
+Covers: header layout (C and C++), init/validation rejection cases, wraparound, overflow (drop newest, `read_index` untouched), underrun zero-fill, planar reads, format round-trips, header tampering after attach, index corruption resync, a threaded SPSC stress test with sequence checking, resampler transparency / block-split invariance / quality / passband flatness, write-path passthrough, gaps/overlaps, chunking, format rejection, zero allocations, a 10-minute ±300/±1000 ppm drift simulation, control-file parsing and file security checks, host-restart detection.
 
-- `install.sh` expects `./build/RadioformDriver.driver` to exist.
-- Script prompts for admin rights (`sudo`) internally for copy/ownership changes.
-- Install target: `/Library/Audio/Plug-Ins/HAL/RadioformDriver.driver`
-- Restarting `coreaudiod` is required for load/unload and interrupts audio briefly.
+## Installing / uninstalling
 
-## Uninstalling
-
-```sh
-cd packages/driver
-./uninstall.sh
-sudo killall coreaudiod
-```
+The menu bar app installs the driver. For development see `install.sh` / `uninstall.sh`. Installing or removing the driver requires restarting `coreaudiod`, which interrupts all audio briefly.
 
 ## Logging
 
-- `os_log` subsystem: `com.radioform.driver`
-- Fallback file log: `/tmp/radioform-driver-debug.log`
-
-Example unified log query:
+`os_log` subsystem `com.radioform.driver` (no log files):
 
 ```sh
 log show --predicate 'subsystem == "com.radioform.driver"' --last 5m
@@ -259,23 +163,20 @@ log show --predicate 'subsystem == "com.radioform.driver"' --last 5m
 
 | Symptom | Check |
 |---|---|
-| No proxy devices appear | Confirm host is running and `/tmp/radioform-devices.txt` exists |
-| `OnStartIO` fails after retries | Confirm shared memory files exist: `ls /tmp/radioform-*` |
-| Audio dropouts | Inspect overrun/underrun stats in logs |
+| No proxy devices appear | Host running? `/tmp/radioform-devices.txt` present, not group/other-writable? Log shows `Skipping uid=...` with the reason |
+| Proxy exists but silent | Log shows `Waiting for host shared memory ...` with the reason (permissions, protocol mismatch from an old host, ...) |
+| Dropouts | `Stats` log line: `dropped` (ring full), `lockSkips`, `drift` |
 | Driver not loading | Verify install path and restart `coreaudiod` |
-| Stale proxy devices | Remove stale `/tmp/radioform-devices.txt` entry source and restart host/`coreaudiod` |
 
 ## Constants
 
 | Constant | Value |
 |---|---|
-| `DEFAULT_SAMPLE_RATE` | 48000 |
-| `DEFAULT_CHANNELS` | 2 |
-| `HEALTH_CHECK_INTERVAL_SEC` | 3 (defined; helper currently not invoked from callback loop) |
-| `HEARTBEAT_INTERVAL_SEC` | 1 (defined; driver heartbeat is currently callback-driven) |
-| `HEARTBEAT_TIMEOUT_SEC` | 5 |
-| `STATS_LOG_INTERVAL_SEC` | 30 |
-| `DEVICE_COOLDOWN_SEC` | 10 |
+| Proxy format | 48000 Hz, 2 channels |
+| Heartbeat timeout | 5 s |
+| Re-add cooldown | 5 s |
+| Monitor tick / sync | 100 ms / 1 s |
+| Stats log interval | 30 s |
+| Ring | 100 ms, target 50% |
 | `RF_MAX_CHANNELS` | 8 |
-| `RF_RING_DURATION_MS_DEFAULT` | 100 |
-| `RF_AUDIO_PROTOCOL_VERSION` | `0x00020000` |
+| `RF_AUDIO_PROTOCOL_VERSION` | `0x00030000` |

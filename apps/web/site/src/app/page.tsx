@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Link from "next/link";
 import FAQ from "./components/FAQ";
 import FaqStep from "./components/FaqStep";
 
@@ -15,7 +16,6 @@ const jsonLd = {
       url: "https://radioform.app",
       downloadUrl:
         "https://github.com/Torteous44/radioform/releases/latest/download/Radioform.dmg",
-      softwareVersion: "latest",
       license: "https://www.gnu.org/licenses/gpl-3.0.html",
       isAccessibleForFree: true,
       offers: {
@@ -27,13 +27,13 @@ const jsonLd = {
         "10-band parametric equalizer (32 Hz to 16 kHz)",
         "Built-in presets for Electronic, Acoustic, Classical, Hip-Hop, Pop, R&B, Rock, Flat",
         "Built-in limiter and preamp",
-        "No latency you can hear",
-        "Sub-1% CPU usage",
+        "Low latency (about 60–75 ms of buffering; fine for music and video, not intended for live monitoring)",
+        "Very low CPU usage",
         "Native Swift/SwiftUI menu bar app",
         "C++ audio engine with cascaded biquad filters",
         "Apple Silicon and Intel support",
       ],
-      screenshot: "https://radioform.app/demo/radioform.png",
+      screenshot: "https://radioform.app/demo/radioform.jpg",
       author: {
         "@type": "Person",
         name: "Pavlos RSA",
@@ -57,7 +57,7 @@ const jsonLd = {
           name: "How does Radioform work?",
           acceptedAnswer: {
             "@type": "Answer",
-            text: "Radioform makes a virtual audio device that sits between your apps and your speakers. Everything you play runs through the EQ engine, then goes on to your real output. No delay you can hear. Under 1% CPU.",
+            text: "Radioform makes a virtual audio device that sits between your apps and your speakers. Everything you play runs through the EQ engine, then goes on to your real output. Low latency (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring), with very low CPU usage.",
           },
         },
         {
@@ -73,7 +73,7 @@ const jsonLd = {
           name: "Is Radioform really free?",
           acceptedAnswer: {
             "@type": "Answer",
-            text: "Yes. It's GPLv3. Fully open source. No cost, no subscription, no data collection. You can read every line of code, build it yourself, or fork it.",
+            text: "Yes. It's GPLv3. Fully open source. No cost, no subscription, and the app collects no data (this website uses Vercel Analytics). You can read every line of code, build it yourself, or fork it.",
           },
         },
       ],
@@ -92,11 +92,10 @@ function StretchedTitle() {
   return (
     <div className="mb-6 w-full">
       <svg
+        aria-hidden="true"
         className="w-full h-12"
         viewBox="0 0 600 48"
         preserveAspectRatio="none"
-        role="img"
-        aria-label="Radioform"
       >
         <text
           x="0"
@@ -119,11 +118,19 @@ const GITHUB_URL = "https://github.com/Torteous44/radioform";
 
 async function getStarCount(): Promise<number | null> {
   try {
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    if (process.env.GITHUB_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
     const res = await fetch(
       "https://api.github.com/repos/Torteous44/radioform",
       {
-        headers: { Accept: "application/vnd.github+json" },
+        headers,
         next: { revalidate: 3600 },
+        signal: AbortSignal.timeout(3000),
       },
     );
     if (!res.ok) return null;
@@ -142,7 +149,9 @@ export default async function Home() {
     <main className="min-h-screen px-4 sm:px-6 pt-[13vh] pb-12 sm:pb-16">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c"),
+        }}
       />
       <div className="max-w-[26rem] mx-auto">
         {/* Hero */}
@@ -151,7 +160,6 @@ export default async function Home() {
             src="/painting1_baked.avif"
             alt=""
             fill
-            priority
             sizes="(min-width: 768px) 512px, 100vw"
             className="object-contain"
           />
@@ -174,57 +182,37 @@ export default async function Home() {
           </p>
           <p>
             Built with C++ and Swift. Read more{" "}
-            <a href="/about" className="underline">
+            <Link href="/about" className="underline">
               here
-            </a>
+            </Link>
             .
           </p>
         </div>
 
         {/* CTA Buttons */}
-        <div className="grid grid-cols-2 gap-3 mb-10">
-          <button
-            disabled
-            className="md:hidden px-5 py-1.5 bg-neutral-300 text-neutral-500 text-sm squircle inline-flex items-center justify-center gap-2 cursor-not-allowed"
-            style={{
-              backgroundImage:
-                "radial-gradient(75% 50% at 50% 0%, rgba(255,255,255,0.3) 12%, transparent), radial-gradient(75% 50% at 50% 85%, rgba(255,255,255,0.15), transparent)",
-              boxShadow: "inset 0 0 2px 1px rgba(255, 255, 255, 0.2)",
-            }}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="14"
-              height="14"
-              fill="currentColor"
-              viewBox="0 0 16 16"
-              className="mb-[2px]"
-            >
-              <path d="M11.182.008C11.148-.03 9.923.023 8.857 1.18c-1.066 1.156-.902 2.482-.878 2.516s1.52.087 2.475-1.258.762-2.391.728-2.43m3.314 11.733c-.048-.096-2.325-1.234-2.113-3.422s1.675-2.789 1.698-2.854-.597-.79-1.254-1.157a3.7 3.7 0 0 0-1.563-.434c-.108-.003-.483-.095-1.254.116-.508.139-1.653.589-1.968.607-.316.018-1.256-.522-2.267-.665-.647-.125-1.333.131-1.824.328-.49.196-1.422.754-2.074 2.237-.652 1.482-.311 3.83-.067 4.56s.625 1.924 1.273 2.796c.576.984 1.34 1.667 1.659 1.899s1.219.386 1.843.067c.502-.308 1.408-.485 1.766-.472.357.013 1.061.154 1.782.539.571.197 1.111.115 1.652-.105.541-.221 1.324-1.059 2.238-2.758q.52-1.185.473-1.282" />
-            </svg>
-            Download on your mac
-          </button>
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 mb-10">
           <a
             href={DOWNLOAD_URL}
-            className="hidden md:inline-flex btn-primary rounded-none px-4 py-0 text-white text-sm rounded-full items-center justify-center gap-2"
+            className="btn-primary px-5 py-1.5 text-white text-sm rounded-full inline-flex items-center justify-center gap-2"
           >
             <svg
+              aria-hidden="true"
               xmlns="http://www.w3.org/2000/svg"
               width="14"
               height="14"
               fill="currentColor"
               viewBox="0 0 16 16"
-              className="mb-[1px] scale-[0.9]"
+              className="mb-[2px] scale-[0.9]"
             >
               <path d="M11.182.008C11.148-.03 9.923.023 8.857 1.18c-1.066 1.156-.902 2.482-.878 2.516s1.52.087 2.475-1.258.762-2.391.728-2.43m3.314 11.733c-.048-.096-2.325-1.234-2.113-3.422s1.675-2.789 1.698-2.854-.597-.79-1.254-1.157a3.7 3.7 0 0 0-1.563-.434c-.108-.003-.483-.095-1.254.116-.508.139-1.653.589-1.968.607-.316.018-1.256-.522-2.267-.665-.647-.125-1.333.131-1.824.328-.49.196-1.422.754-2.074 2.237-.652 1.482-.311 3.83-.067 4.56s.625 1.924 1.273 2.796c.576.984 1.34 1.667 1.659 1.899s1.219.386 1.843.067c.502-.308 1.408-.485 1.766-.472.357.013 1.061.154 1.782.539.571.197 1.111.115 1.652-.105.541-.221 1.324-1.059 2.238-2.758q.52-1.185.473-1.282" />
             </svg>
-            <span className="-translate-y-px">Download</span>
+            <span className="-translate-y-px">Download for Mac</span>
           </a>
           <a
             href={GITHUB_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="btn-secondary rounded-none px-5 py-0 border border-neutral-300 text-sm rounded-full inline-flex items-center justify-center gap-1"
+            className="btn-secondary px-5 py-1.5 border border-neutral-300 text-sm rounded-full inline-flex items-center justify-center gap-1"
           >
             {stars !== null ? (
               <>
@@ -232,7 +220,7 @@ export default async function Home() {
                 <span className="inline-flex items-center gap-0.5 text-[10px] text-neutral-500">
                   ({stars.toLocaleString("en-US")}
                   <svg
-                    aria-hidden
+                    aria-hidden="true"
                     width="11"
                     height="11"
                     viewBox="0 0 24 24"
@@ -248,6 +236,9 @@ export default async function Home() {
               <span className="-translate-y-px">GitHub</span>
             )}
           </a>
+          <span className="text-xs text-neutral-600 text-center sm:text-left">
+            macOS 13+
+          </span>
         </div>
 
         {/* FAQs */}
@@ -286,15 +277,16 @@ export default async function Home() {
             answer={
               <FaqStep
                 src="/instructions/faq-how-it-works.png"
-                width={866}
-                height={397}
-                alt="Your apps' sound runs through Radioform to your speakers with zero delay and under 1% CPU."
+                width={842}
+                height={489}
+                alt="Your apps' sound runs through Radioform to your speakers with low latency and very low CPU usage."
               >
                 <p>
                   Radioform makes a virtual audio device that sits between your
                   apps and your speakers. Everything you play runs through the
-                  EQ engine, then goes on to your real output. No delay. Under
-                  1% CPU usage.
+                  EQ engine, then goes on to your real output. Low latency (about
+                  60–75 ms of buffering, fine for music and video; not intended
+                  for live monitoring), with very low CPU usage.
                 </p>
               </FaqStep>
             }
@@ -329,8 +321,9 @@ export default async function Home() {
               >
                 <p>
                   Yes. It&apos;s GPLv3. Fully open source. No cost, no
-                  subscription, no data collection. You can read every line of
-                  code, build it yourself, or fork it.
+                  subscription, and the app collects no data (this website uses
+                  Vercel Analytics). You can read every line of code, build it
+                  yourself, or fork it.
                 </p>
               </FaqStep>
             }

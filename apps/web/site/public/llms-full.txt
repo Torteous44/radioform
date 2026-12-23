@@ -45,14 +45,14 @@ These are solid starting points. You can also save your own custom curves for sp
 - You can push the EQ aggressively without worrying about distortion
 
 ### Performance
-- Sub-1% CPU usage
-- No latency you can hear
+- Very low CPU usage
+- Low latency (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring)
 - You won't notice it's running, except that things sound better
 
 ## Technical Architecture
 
 ### Audio Engine
-The audio engine is written in C++ using cascaded biquad filters for precise EQ control. It runs in its own process with pre-allocated buffers, so there's no latency you can hear.
+The audio engine is written in C++ using cascaded biquad filters for precise EQ control. It runs in its own process with pre-allocated buffers, so latency stays low (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring).
 
 ### Virtual Audio Device
 Radioform installs a virtual audio device using Apple's Audio Server Plugin (libASPL) framework. All system sound passes through this device, gets processed by the EQ engine, and continues to your actual speakers or headphones.
@@ -68,13 +68,13 @@ The app and audio engine communicate through a clean C API and shared memory for
 - macOS 13.0 Ventura or later
 - Runs natively on Apple Silicon and Intel
 - Signed and notarized by Apple
-- Updates happen automatically
+- Checks for updates automatically (via Sparkle) and asks before installing
 
 ## Licensing & Privacy
 
 - Open source under GPLv3
 - Completely free—no subscriptions, no hidden costs
-- No data collection whatsoever
+- No data collection in the app (the website uses Vercel Analytics)
 - Full source code available on GitHub
 
 ## How To Get Started
@@ -84,18 +84,6 @@ The app and audio engine communicate through a clean C API and shared memory for
 3. Select your audio output device
 4. Choose a preset or create your own EQ curve
 5. Enjoy your customized sound
-
-## Comparison With Alternatives
-
-| Feature | Radioform | SoundSource | eqMac | Boom 3D |
-|---|---|---|---|---|
-| Price | Free | $39 | Free/Paid | $19.99 |
-| Open Source | Yes (GPLv3) | No | Partially | No |
-| Native App | Yes (Swift) | Yes | Electron | Yes |
-| System-Wide EQ | Yes | Yes | Yes | Yes |
-| Saved Custom Curves | Yes | Yes | Limited | No |
-| CPU Usage | Sub-1% | Low | Moderate | Moderate |
-| Latency | None audible | Low | Low | Low |
 
 ## Links
 

@@ -1,5 +1,6 @@
 import Foundation
-@preconcurrency import AppKit
+import Combine
+import RadioformAppCore
 
 /// Driver installation states
 enum DriverInstallState: Equatable {
@@ -48,250 +49,204 @@ enum DriverInstallState: Equatable {
     }
 }
 
-/// Handles driver installation and verification
-class DriverInstaller: ObservableObject {
+/// Handles driver installation, update, and verification.
+final class DriverInstaller: ObservableObject {
     @Published var state: DriverInstallState = .notStarted
     @Published var progress: Double = 0.0
 
-    private let driverName = "RadioformDriver.driver"
-    private let driverDestination = "/Library/Audio/Plug-Ins/HAL"
+    private let installLock = NSLock()
+    private var installInProgress = false
 
-    /// Install the driver with progress updates
+    private func beginInstall() -> Bool {
+        installLock.lock()
+        defer { installLock.unlock() }
+        if installInProgress { return false }
+        installInProgress = true
+        return true
+    }
+
+    private func endInstall() {
+        installLock.lock()
+        installInProgress = false
+        installLock.unlock()
+    }
+
+    /// Install or update the driver with progress updates.
+    /// Skips only when the installed version equals the bundled version and the bundle is
+    /// intact and compatible.
+    @MainActor
     func installDriver() async throws {
-        await MainActor.run { state = .checkingExisting; progress = 0.1 }
+        guard beginInstall() else {
+            print("Driver installation already in progress, ignoring duplicate request")
+            return
+        }
+        defer { endInstall() }
 
-        // Check if driver is already installed (fast file check)
-        if isDriverInstalled() {
-            print("Driver already installed, skipping installation")
-            await MainActor.run { state = .complete; progress = 1.0 }
+        state = .checkingExisting
+        progress = 0.1
+
+        let driverSource = try findDriverBundle()
+        guard let bundledVersion = DriverBundle.version(atDriverBundlePath: driverSource) else {
+            throw DriverInstallError.invalidSource("Bundled driver is missing valid version metadata")
+        }
+
+        let installedPath = DriverBundle.installedBundlePath
+        let installedVersion = DriverBundle.version(atDriverBundlePath: installedPath)
+        let installedIntact = DriverBundle.isIntact(atDriverBundlePath: installedPath)
+
+        if let installedVersion = installedVersion,
+           VersionManager.versionsAreEqual(installedVersion, bundledVersion),
+           installedIntact,
+           !VersionManager.installedDriverIsIncompatible() {
+            print("Driver already up to date (version \(installedVersion)), skipping installation")
+            state = .complete
+            progress = 1.0
             return
         }
 
-        await MainActor.run { state = .copying; progress = 0.3 }
-
-        // Find driver bundle in app resources
-        guard let driverSource = findDriverBundle() else {
-            throw DriverInstallError.driverNotFound
+        if FileManager.default.fileExists(atPath: installedPath) {
+            print("Installed driver needs replacement (installed: \(installedVersion ?? "unreadable"), bundled: \(bundledVersion), intact: \(installedIntact))")
         }
 
-        // Install driver with single admin prompt (copy + permissions + restart)
+        state = .copying
+        progress = 0.3
+
         try await installDriverWithPrivileges(from: driverSource)
 
-        // Update progress through the stages
-        await MainActor.run { state = .settingPermissions; progress = 0.5 }
-        try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
+        state = .settingPermissions
+        progress = 0.5
+        try await Task.sleep(nanoseconds: 500_000_000)
 
-        await MainActor.run { state = .restartingAudio; progress = 0.7 }
-
-        // Wait for audio system to restart
+        state = .restartingAudio
+        progress = 0.7
         print("Waiting for audio system to restart...")
-        try await Task.sleep(nanoseconds: 2_000_000_000) // 2 seconds
+        try await Task.sleep(nanoseconds: 2_000_000_000)
 
-        await MainActor.run { state = .verifying; progress = 0.9 }
+        state = .verifying
+        progress = 0.9
 
-        // Verify installation by checking if file exists (fast check)
-        let driverPath = "\(driverDestination)/\(driverName)"
-        if FileManager.default.fileExists(atPath: driverPath) {
-            print("Driver verified: file exists at \(driverPath)")
-        } else {
-            throw DriverInstallError.copyFailed("Driver file not found after installation")
+        guard DriverBundle.isIntact(atDriverBundlePath: installedPath) else {
+            throw DriverInstallError.verificationFailed
+        }
+        guard let actualVersion = DriverBundle.version(atDriverBundlePath: installedPath),
+              VersionManager.versionsAreEqual(actualVersion, bundledVersion)
+        else {
+            throw DriverInstallError.verificationFailed
         }
 
-        await MainActor.run { state = .complete; progress = 1.0 }
-        print("Driver installed successfully")
+        state = .complete
+        progress = 1.0
+        print("Driver installed successfully (version \(actualVersion))")
     }
 
-    /// Check if driver is currently loaded
-    func isDriverLoaded() -> Bool {
-        let task = Process()
-        task.launchPath = "/usr/sbin/system_profiler"
-        task.arguments = ["SPAudioDataType"]
+    /// Find and validate the bundled driver inside Bundle.main's Resources.
+    private func findDriverBundle() throws -> String {
+        let fileManager = FileManager.default
+        let resourcesRoot = Bundle.main.resourceURL?.path ?? Bundle.main.resourcePath
+        var candidates: [String] = []
 
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-
-        do {
-            try task.run()
-            task.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let output = String(data: data, encoding: .utf8) {
-                return output.contains("Radioform")
-            }
-        } catch {
-            print("Failed to check driver status: \(error)")
-        }
-
-        return false
-    }
-
-    /// Check if driver is installed (file exists)
-    func isDriverInstalled() -> Bool {
-        let driverPath = "\(driverDestination)/\(driverName)"
-        return FileManager.default.fileExists(atPath: driverPath)
-    }
-
-    /// Find driver bundle in app resources
-    private func findDriverBundle() -> String? {
-        // For development: check if running from build directory
         if let bundlePath = Bundle.main.resourcePath {
-            let driverPath = "\(bundlePath)/\(driverName)"
-            if FileManager.default.fileExists(atPath: driverPath) {
-                return driverPath
-            }
+            candidates.append("\(bundlePath)/\(DriverBundle.driverName)")
+            candidates.append("\(bundlePath)/Resources/\(DriverBundle.driverName)")
+        }
+        if let resourcePath = Bundle.main.path(forResource: "RadioformDriver", ofType: "driver") {
+            candidates.append(resourcePath)
         }
 
-        // For production: driver should be in Resources
-        if let resourcePath = Bundle.main.path(forResource: "RadioformDriver", ofType: "driver") {
-            return resourcePath
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if fileManager.fileExists(atPath: candidate) || URL(fileURLWithPath: candidate).isSymlink {
+                return try DriverInstallScript.validateDriverSource(candidate, resourcesRoot: resourcesRoot)
+            }
         }
 
         print("WARNING: Driver bundle not found in app resources")
-        return nil
+        throw DriverInstallError.driverNotFound
     }
 
-    /// Install driver with single admin prompt (combines copy, permissions, and restart)
+    /// Install driver with a single admin prompt via osascript (argv, never string interpolation).
     private func installDriverWithPrivileges(from source: String) async throws {
-        // Escape single quotes in paths for shell
-        let escapedSource = source.replacingOccurrences(of: "'", with: "'\\''")
-        let escapedDest = driverDestination.replacingOccurrences(of: "'", with: "'\\''")
-        let driverPath = "\(driverDestination)/\(driverName)"
-        let escapedDriverPath = driverPath.replacingOccurrences(of: "'", with: "'\\''")
+        let token = UUID().uuidString
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+        let script = try DriverInstallScript.privilegedAppleScript(
+            source: source,
+            stagingToken: token
+        )
+        try await Self.runAppleScript(script)
+        print("Driver installed and coreaudiod restarted")
+    }
 
-        // Combine all operations into single command chain
-        let script = """
-        do shell script "cp -R '\(escapedSource)' '\(escapedDest)/' && \
-        chown -R root:wheel '\(escapedDriverPath)' && \
-        chmod -R 755 '\(escapedDriverPath)' && \
-        killall coreaudiod" with administrator privileges
-        """
-
-        // Run AppleScript on background queue to avoid blocking UI
+    /// Run AppleScript through /usr/bin/osascript with the script passed as an argv value.
+    /// Runs off the main thread and drains the output pipe before waiting for exit.
+    private nonisolated static func runAppleScript(_ source: String) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
-                let appleScript = NSAppleScript(source: script)
-                var errorDict: NSDictionary?
-                appleScript?.executeAndReturnError(&errorDict)
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                task.arguments = ["-e", source]
 
-                if let errorDict = errorDict,
-                   let errorMessage = errorDict["NSAppleScriptErrorMessage"] as? String {
-                    print("Failed to install driver: \(errorMessage)")
-                    continuation.resume(throwing: DriverInstallError.copyFailed(errorMessage))
-                } else {
-                    print("Driver installed and coreaudiod restarted")
+                let pipe = Pipe()
+                task.standardOutput = pipe
+                task.standardError = pipe
+
+                do {
+                    try task.run()
+                } catch {
+                    continuation.resume(
+                        throwing: DriverInstallError.installFailed(
+                            "Could not launch osascript: \(error.localizedDescription)"
+                        )
+                    )
+                    return
+                }
+
+                // Drain until EOF (child exit) before waitUntilExit() to avoid pipe deadlocks.
+                let outputData = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+
+                if task.terminationStatus == 0 {
                     continuation.resume()
+                } else {
+                    let output = String(data: outputData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let message = output.isEmpty
+                        ? "osascript exited with status \(task.terminationStatus)"
+                        : output
+                    print("Driver install failed: \(message)")
+                    continuation.resume(throwing: DriverInstallError.installFailed(message))
                 }
             }
         }
     }
+}
 
-    /// Copy driver using AppleScript with admin privileges
-    @MainActor
-    private func copyDriverWithPrivileges(from source: String) async throws {
-        // Escape single quotes in paths for shell
-        let escapedSource = source.replacingOccurrences(of: "'", with: "'\\''")
-        let escapedDest = driverDestination.replacingOccurrences(of: "'", with: "'\\''")
-
-        let script = "do shell script \"cp -R '\(escapedSource)' '\(escapedDest)/'\" with administrator privileges"
-
-        let appleScript = NSAppleScript(source: script)
-
-        // Execute on main thread (AppleScript requires it)
-        var errorDict: NSDictionary?
-        appleScript?.executeAndReturnError(&errorDict)
-
-        if let errorDict = errorDict,
-           let errorMessage = errorDict["NSAppleScriptErrorMessage"] as? String {
-            print("Failed to copy driver: \(errorMessage)")
-            throw DriverInstallError.copyFailed(errorMessage)
+private extension URL {
+    var isSymlink: Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return false
         }
-    }
-
-    /// Set driver permissions using AppleScript
-    @MainActor
-    private func setDriverPermissions() async throws {
-        let driverPath = "\(driverDestination)/\(driverName)"
-        let escapedPath = driverPath.replacingOccurrences(of: "'", with: "'\\''")
-
-        let script = "do shell script \"chown -R root:wheel '\(escapedPath)' && chmod -R 755 '\(escapedPath)'\" with administrator privileges"
-
-        let appleScript = NSAppleScript(source: script)
-
-        // Execute on main thread (AppleScript requires it)
-        var errorDict: NSDictionary?
-        appleScript?.executeAndReturnError(&errorDict)
-
-        if let errorDict = errorDict,
-           let errorMessage = errorDict["NSAppleScriptErrorMessage"] as? String {
-            print("Failed to set permissions: \(errorMessage)")
-            throw DriverInstallError.permissionsFailed(errorMessage)
-        }
-    }
-
-    /// Restart coreaudiod using AppleScript
-    @MainActor
-    private func restartAudio() async throws {
-        let script = "do shell script \"killall coreaudiod\" with administrator privileges"
-
-        let appleScript = NSAppleScript(source: script)
-
-        // Execute on main thread (AppleScript requires it)
-        var errorDict: NSDictionary?
-        appleScript?.executeAndReturnError(&errorDict)
-
-        if let errorDict = errorDict,
-           let errorMessage = errorDict["NSAppleScriptErrorMessage"] as? String {
-            print("Failed to restart coreaudiod: \(errorMessage)")
-            throw DriverInstallError.audioRestartFailed(errorMessage)
-        }
-
-        print("coreaudiod restarted")
-    }
-
-    /// Uninstall driver (for testing)
-    func uninstallDriver() throws {
-        let driverPath = "\(driverDestination)/\(driverName)"
-        let escapedPath = driverPath.replacingOccurrences(of: "'", with: "'\\''")
-
-        let script = "do shell script \"rm -rf '\(escapedPath)'\" with administrator privileges"
-
-        let appleScript = NSAppleScript(source: script)
-        var errorDict: NSDictionary?
-        appleScript?.executeAndReturnError(&errorDict)
-
-        if let errorDict = errorDict {
-            let errorMessage = errorDict["NSAppleScriptErrorMessage"] as? String ?? "Unknown error"
-            throw DriverInstallError.uninstallFailed(errorMessage)
-        }
-
-        print("Driver uninstalled")
+        return (attributes[.type] as? FileAttributeType) == .typeSymbolicLink
     }
 }
 
 /// Driver installation errors
 enum DriverInstallError: Error, LocalizedError {
     case driverNotFound
-    case copyFailed(String)
-    case permissionsFailed(String)
-    case audioRestartFailed(String)
+    case invalidSource(String)
+    case installFailed(String)
     case verificationFailed
-    case uninstallFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .driverNotFound:
             return "Driver bundle not found in app resources"
-        case .copyFailed(let message):
-            return "Failed to copy driver: \(message)"
-        case .permissionsFailed(let message):
-            return "Failed to set permissions: \(message)"
-        case .audioRestartFailed(let message):
-            return "Failed to restart audio system: \(message)"
+        case .invalidSource(let message):
+            return "Invalid driver bundle: \(message)"
+        case .installFailed(let message):
+            return "Failed to install driver: \(message)"
         case .verificationFailed:
             return "Driver installation could not be verified"
-        case .uninstallFailed(let message):
-            return "Failed to uninstall driver: \(message)"
         }
     }
 }

@@ -43,6 +43,11 @@ body {
     .rf-fade {
         animation: none;
     }
+
+    .rf-faq-panel,
+    .rf-faq-icon {
+        transition: none !important;
+    }
 }
 
 /* Primary button (Download) */

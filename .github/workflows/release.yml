@@ -4,23 +4,32 @@ on:
   push:
     tags:
       - "v*"
+  # Manual runs are dry-runs only: they execute the test/build suite and never
+  # sign, notarize, or publish. Publishing requires a v* tag push.
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Version to release (e.g., 1.0.0)"
-        required: true
+
+permissions:
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   MACOSX_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
+  test:
+    name: Test suite
+    uses: ./.github/workflows/test-suite.yml
+    permissions:
+      contents: read
+
   build-and-release:
     name: Build, Sign, Notarize & Release
-    runs-on: macos-14
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-15
     # Signing / notarization / Sparkle secrets only run after environment approval.
     # Repo secrets still work here; prefer moving them to the "release" environment.
     environment: release
@@ -29,51 +38,57 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
-      - name: Fetch libASPL tags
+      - name: Verify libASPL submodule
         run: |
-          git -C packages/driver/vendor/libASPL fetch --tags --force --prune --update-shallow || true
+          set -euo pipefail
+          if [ ! -f packages/driver/vendor/libASPL/CMakeLists.txt ]; then
+            echo "ERROR: libASPL submodule is missing; run git submodule update --init --recursive" >&2
+            exit 1
+          fi
 
       - name: Determine version
         id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          else
-            VERSION="${GITHUB_REF#refs/tags/v}"
+          set -euo pipefail
+          TAG="$REF_NAME"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "ERROR: tag '$TAG' is not a valid release tag (vMAJOR.MINOR.PATCH[-prerelease])" >&2
+            exit 1
           fi
+          VERSION="${TAG#v}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Building version: $VERSION"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Update Component Versions
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Update Component Versions
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          # Check if driver code has changed since last release
-          CURRENT_DRIVER_VERSION=$(cat packages/driver/VERSION 2>/dev/null || echo "1.0.0")
-          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+          set -euo pipefail
+          # The driver keeps the version of the last release that changed its code,
+          # so app-only releases do not trigger a driver reinstall.
+          DRIVER_VERSION=$(./tools/driver_version.sh "$TAG")
+          echo "App version: $VERSION, driver version: $DRIVER_VERSION"
+          ./tools/update_versions.sh "$VERSION" --app-only
+          ./tools/update_versions.sh "$DRIVER_VERSION" --driver-only
 
-          # Check if driver files changed since last tag
-          DRIVER_CHANGED=$(git diff --name-only "$LAST_TAG" HEAD -- packages/driver/src packages/driver/include packages/driver/CMakeLists.txt 2>/dev/null | wc -l || echo "1")
+          echo "Version update complete"
 
-          if [ "$DRIVER_CHANGED" -gt 0 ]; then
-            echo "🔧 Driver code changed - updating all components to ${{ steps.version.outputs.version }}"
-            ./tools/update_versions.sh ${{ steps.version.outputs.version }}
-          else
-            echo "📱 Driver unchanged - updating app only to ${{ steps.version.outputs.version }}"
-            ./tools/update_versions.sh ${{ steps.version.outputs.version }} --app-only
-            echo "   Driver remains at version: $CURRENT_DRIVER_VERSION"
-          fi
-
-          echo "✓ Version update complete"
-
-          # Show what changed for verification
-          git diff apps/mac/RadioformApp/Info.plist packages/driver/Info.plist packages/host/Info.plist
+          # Verify component versions are consistent and show what changed
+          ./tools/check_versions.sh
+          git diff -- apps/mac/RadioformApp/Info.plist packages/driver/Info.plist packages/driver/VERSION packages/driver/CMakeLists.txt
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Install Apple Certificate
@@ -84,208 +99,229 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
-          # Create variables
-          CERTIFICATE_PATH=$RUNNER_TEMP/certificate.p12
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          set -euo pipefail
+          CERTIFICATE_PATH="$RUNNER_TEMP/certificate.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing-$RANDOM.keychain-db"
+          ORIG_KEYCHAINS_FILE="$RUNNER_TEMP/original-keychains.txt"
 
-          # Decode certificate from base64
-          echo -n "$APPLE_CERTIFICATE" | base64 --decode -o $CERTIFICATE_PATH
+          trap 'rm -f "$CERTIFICATE_PATH"' EXIT
+
+          # Save search list for always() cleanup
+          security list-keychains -d user > "$ORIG_KEYCHAINS_FILE" || true
+
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+          (umask 077; printf '%s' "$APPLE_CERTIFICATE" | base64 --decode -o "$CERTIFICATE_PATH")
 
           # Create temporary keychain
-          security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          # Import certificate
-          security import $CERTIFICATE_PATH -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
-          security list-keychain -d user -s $KEYCHAIN_PATH
+          # Import certificate trusting only codesign/security (not -A)
+          security import "$CERTIFICATE_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERTIFICATE_PATH"
+
+          # Add keychain to search list without discarding existing entries
+          # (`security` prints paths indented and quoted; plain `read` trims the indent)
+          EXISTING_KEYCHAINS=()
+          while read -r line; do
+            line="${line#\"}"
+            line="${line%\"}"
+            if [ -n "$line" ]; then
+              EXISTING_KEYCHAINS+=("$line")
+            fi
+          done < <(security list-keychains -d user 2>/dev/null || true)
+          if [ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+          else
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+          fi
 
           # Verify certificate installed
-          security find-identity -v -p codesigning $KEYCHAIN_PATH
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
 
-          echo "✓ Apple certificate installed"
+          echo "Apple certificate installed"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Build All Components
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Build DSP Library (universal)
         run: |
+          set -euo pipefail
           cmake -S packages/dsp -B packages/dsp/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
           cmake --build packages/dsp/build --config Release --parallel
-          echo "✓ DSP library built (universal)"
+          echo "DSP library built (universal)"
 
       - name: Build HAL Driver (universal)
         run: |
+          set -euo pipefail
           cmake -S packages/driver -B packages/driver/build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
           cmake --build packages/driver/build --config Release --parallel
-          echo "✓ HAL driver built (universal)"
+          echo "HAL driver built (universal)"
 
       - name: Build Host Engine (universal)
         run: |
+          set -euo pipefail
           swift build --configuration release --package-path packages/host \
             --triple arm64-apple-macosx
           swift build --configuration release --package-path packages/host \
             --triple x86_64-apple-macosx
+          test -f packages/host/.build/arm64-apple-macosx/release/RadioformHost
+          test -f packages/host/.build/x86_64-apple-macosx/release/RadioformHost
           mkdir -p packages/host/.build/universal/release
+          rm -f packages/host/.build/universal/release/RadioformHost
           lipo -create -output packages/host/.build/universal/release/RadioformHost \
             packages/host/.build/arm64-apple-macosx/release/RadioformHost \
             packages/host/.build/x86_64-apple-macosx/release/RadioformHost
-          echo "✓ Host engine built (universal)"
+          echo "Host engine built (universal)"
 
       - name: Build Menu Bar App (universal)
         run: |
+          set -euo pipefail
           swift build --configuration release --package-path apps/mac/RadioformApp \
             --triple arm64-apple-macosx
           swift build --configuration release --package-path apps/mac/RadioformApp \
             --triple x86_64-apple-macosx
+          test -f apps/mac/RadioformApp/.build/arm64-apple-macosx/release/RadioformApp
+          test -f apps/mac/RadioformApp/.build/x86_64-apple-macosx/release/RadioformApp
           mkdir -p apps/mac/RadioformApp/.build/universal/release
+          rm -f apps/mac/RadioformApp/.build/universal/release/RadioformApp
           lipo -create -output apps/mac/RadioformApp/.build/universal/release/RadioformApp \
             apps/mac/RadioformApp/.build/arm64-apple-macosx/release/RadioformApp \
             apps/mac/RadioformApp/.build/x86_64-apple-macosx/release/RadioformApp
-          echo "✓ Menu bar app built (universal)"
+          echo "Menu bar app built (universal)"
 
       - name: Verify universal architectures
         run: |
-          echo "Verifying universal binary architectures..."
-          lipo -archs packages/dsp/build/libradioform_dsp.a
-          lipo -archs packages/driver/build/RadioformDriver.driver/Contents/MacOS/RadioformDriver
-          lipo -archs packages/host/.build/universal/release/RadioformHost
-          lipo -archs apps/mac/RadioformApp/.build/universal/release/RadioformApp
-          echo "✓ All binaries are universal"
+          set -euo pipefail
+          check_universal() {
+            local path="$1"
+            local label="$2"
+            test -e "$path" || { echo "ERROR: $label missing at $path" >&2; exit 1; }
+            if ! lipo "$path" -verify_arch arm64 x86_64 >/dev/null 2>&1; then
+              echo "ERROR: $label is not universal: $(lipo -archs "$path" 2>&1 || true)" >&2
+              exit 1
+            fi
+            echo "OK: $label [$(lipo -archs "$path")]"
+          }
+          check_universal packages/dsp/build/libradioform_dsp.a "DSP library"
+          check_universal packages/driver/build/RadioformDriver.driver/Contents/MacOS/RadioformDriver "HAL driver"
+          check_universal packages/host/.build/universal/release/RadioformHost "RadioformHost"
+          check_universal apps/mac/RadioformApp/.build/universal/release/RadioformApp "RadioformApp"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Create App Bundle
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Create App Bundle
         run: |
+          set -euo pipefail
           make bundle
-          echo "✓ App bundle created"
+          echo "App bundle created"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Code Sign
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Code Sign App
         run: |
+          set -euo pipefail
           make sign
-          echo "✓ App signed"
+          echo "App signed"
 
       - name: Verify Signatures
         run: |
+          set -euo pipefail
           ./tools/verify_signatures.sh
-          echo "✓ Signatures verified"
+          echo "Signatures verified"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-      #  Notarize
+      #  Notarize App
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Notarize App
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          # Create zip for notarization
-          ditto -c -k --keepParent dist/Radioform.app dist/Radioform.zip
-
-          RESULT_JSON=$(mktemp)
-
-          # Submit for notarization and capture the result
-          if ! xcrun notarytool submit dist/Radioform.zip \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_ID_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait \
-            --output-format json > "$RESULT_JSON"; then
-            echo "Notary submission failed"
-            cat "$RESULT_JSON" || true
-            SUBMISSION_ID=$(python -c 'import json,sys, pathlib; p=pathlib.Path(sys.argv[1]); data=json.loads(p.read_text()) if p.exists() else {}; print(data.get("id",""))' "$RESULT_JSON")
-            if [ -n "$SUBMISSION_ID" ]; then
-              xcrun notarytool log "$SUBMISSION_ID" \
-                --apple-id "$APPLE_ID" \
-                --password "$APPLE_ID_PASSWORD" \
-                --team-id "$APPLE_TEAM_ID" || true
-            fi
-            exit 1
-          fi
-
-          STATUS=$(python -c 'import json,sys, pathlib; p=pathlib.Path(sys.argv[1]); data=json.loads(p.read_text()) if p.exists() else {}; print(data.get("status",""))' "$RESULT_JSON")
-          SUBMISSION_ID=$(python -c 'import json,sys, pathlib; p=pathlib.Path(sys.argv[1]); data=json.loads(p.read_text()) if p.exists() else {}; print(data.get("id",""))' "$RESULT_JSON")
-
-          echo "Submission ID: ${SUBMISSION_ID}"
-          echo "Status: ${STATUS}"
-
-          if [ "$STATUS" != "Accepted" ]; then
-            echo "Notary submission returned status: $STATUS"
-            if [ -n "$SUBMISSION_ID" ]; then
-              xcrun notarytool log "$SUBMISSION_ID" \
-                --apple-id "$APPLE_ID" \
-                --password "$APPLE_ID_PASSWORD" \
-                --team-id "$APPLE_TEAM_ID" || true
-            fi
-            exit 1
-          fi
-
-          # Staple the ticket
-          xcrun stapler staple dist/Radioform.app
-
-          # Clean up
-          rm dist/Radioform.zip "$RESULT_JSON"
-
-          echo "✓ App notarized and stapled"
+        run: ./tools/notarize.sh dist/Radioform.app
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Create DMG
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Install DMG Tools
+        env:
+          CREATE_DMG_VERSION: "1.3.0"
+          CREATE_DMG_SHA256: "c50d2bc97c3d6292642bac55f530d247eaf4bf65ee605f26b4caf339383e381c"
         run: |
-          brew install create-dmg
-          echo "✓ create-dmg installed"
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          mkdir -p "$TOOLS_DIR"
+          ARCHIVE="$RUNNER_TEMP/create-dmg.tar.gz"
+          curl -fsSL -o "$ARCHIVE" \
+            "https://github.com/create-dmg/create-dmg/archive/refs/tags/v${CREATE_DMG_VERSION}.tar.gz"
+          echo "${CREATE_DMG_SHA256}  ${ARCHIVE}" | shasum -a 256 -c -
+          tar -xzf "$ARCHIVE" -C "$TOOLS_DIR"
+          chmod +x "$TOOLS_DIR/create-dmg-${CREATE_DMG_VERSION}/create-dmg"
+          echo "$TOOLS_DIR/create-dmg-${CREATE_DMG_VERSION}" >> "$GITHUB_PATH"
+          echo "create-dmg ${CREATE_DMG_VERSION} installed (checksum verified)"
 
-      - name: Create DMG
+      - name: Create DMG and Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          DMG_NAME="Radioform.dmg"
-
-          # Use the create_dmg.sh script for proper layout (app + Applications symlink)
+          set -euo pipefail
           ./tools/create_dmg.sh
 
-          # Sign the DMG
-          IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | awk -F'"' '{print $2}')
-          codesign --force --sign "$IDENTITY" "dist/${DMG_NAME}"
-
-          # Notarize the DMG
-          xcrun notarytool submit "dist/${DMG_NAME}" \
-            --apple-id "${{ secrets.APPLE_ID }}" \
-            --password "${{ secrets.APPLE_ID_PASSWORD }}" \
-            --team-id "${{ secrets.APPLE_TEAM_ID }}" \
-            --wait
-
-          xcrun stapler staple "dist/${DMG_NAME}"
-
-          echo "dmg_name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "✓ DMG created: ${DMG_NAME}"
-        id: dmg
-
-      # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-      #  Install Sparkle Tools
-      # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-      - name: Install Sparkle Tools
-        run: |
-          brew install sparkle
-          # Add Sparkle CLI tools to PATH (generate_appcast lives inside the cask payload)
-          SPARKLE_BIN=$(find "$(brew --prefix)/Caskroom/sparkle" -name generate_appcast -type f | head -1)
-          if [ -z "$SPARKLE_BIN" ]; then
-            SPARKLE_BIN=$(find /Applications -path "*Sparkle*bin/generate_appcast" -type f | head -1)
-          fi
-          if [ -z "$SPARKLE_BIN" ]; then
-            echo "❌ generate_appcast not found after installing Sparkle cask"
+          IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -n 1 | awk -F'"' '{print $2}')
+          if [ -z "$IDENTITY" ]; then
+            echo "ERROR: No Developer ID Application identity found for DMG signing" >&2
             exit 1
           fi
-          echo "Found generate_appcast at $SPARKLE_BIN"
-          echo "SPARKLE_BIN=$SPARKLE_BIN" >> $GITHUB_ENV
+          codesign --force --timestamp --sign "$IDENTITY" dist/Radioform.dmg
+
+          ./tools/notarize.sh dist/Radioform.dmg
+          echo "DMG created, signed and notarized: dist/Radioform.dmg"
+
+      # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+      #  Install Sparkle Tools (pinned to Package.resolved)
+      # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+      - name: Install Sparkle Tools
+        env:
+          SPARKLE_VERSION: "2.8.1"
+          SPARKLE_SHA256: "5cddb7695674ef7704268f38eccaee80e3accbf19e61c1689efff5b6116d85be"
+        run: |
+          set -euo pipefail
+          RESOLVED_VERSION=$(python3 -c '
+          import json
+          with open("apps/mac/RadioformApp/Package.resolved", encoding="utf-8") as f:
+              data = json.load(f)
+          print(next(p["state"]["version"] for p in data["pins"] if p["identity"] == "sparkle"))
+          ')
+          if [ "$RESOLVED_VERSION" != "$SPARKLE_VERSION" ]; then
+            echo "ERROR: Package.resolved pins Sparkle $RESOLVED_VERSION but workflow expects $SPARKLE_VERSION; update SPARKLE_VERSION and SPARKLE_SHA256" >&2
+            exit 1
+          fi
+          SPARKLE_DIR="$RUNNER_TEMP/sparkle-$SPARKLE_VERSION"
+          ARCHIVE="$RUNNER_TEMP/Sparkle-$SPARKLE_VERSION.tar.xz"
+          curl -fsSL -o "$ARCHIVE" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+          echo "${SPARKLE_SHA256}  ${ARCHIVE}" | shasum -a 256 -c -
+          mkdir -p "$SPARKLE_DIR"
+          tar -xf "$ARCHIVE" -C "$SPARKLE_DIR"
+          test -x "$SPARKLE_DIR/bin/generate_appcast"
+          echo "SPARKLE_BIN=$SPARKLE_DIR/bin/generate_appcast" >> "$GITHUB_ENV"
+          echo "Sparkle tools ${SPARKLE_VERSION} installed (checksum verified)"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Generate Sparkle Appcast
@@ -294,46 +330,42 @@ jobs:
         env:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
           APP_VERSION: ${{ steps.version.outputs.version }}
-          DMG_NAME: ${{ steps.dmg.outputs.dmg_name }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if [ -z "$SPARKLE_PRIVATE_KEY" ]; then
-            echo "❌ SPARKLE_PRIVATE_KEY secret is not set"
+            echo "ERROR: SPARKLE_PRIVATE_KEY secret is not set" >&2
             exit 1
           fi
 
           KEY_PATH="$RUNNER_TEMP/sparkle_ed25519.key"
-          # Secret should be the raw Ed25519 private key string (as generated by Sparkle's generate_keys)
-          # Restrict permissions before writing key material
           umask 077
           printf "%s" "$SPARKLE_PRIVATE_KEY" > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
 
-          DOWNLOAD_PREFIX="https://github.com/${{ github.repository }}/releases/download/v${APP_VERSION}"
+          DOWNLOAD_PREFIX="https://github.com/${REPO}/releases/download/v${APP_VERSION}"
 
           cleanup_sparkle_key() {
             if [ -f "$KEY_PATH" ]; then
-              # Overwrite then remove so key material is not left on disk
               dd if=/dev/zero of="$KEY_PATH" bs=1024 count=4 conv=notrunc status=none 2>/dev/null || true
               rm -f "$KEY_PATH"
             fi
-            unset SPARKLE_PRIVATE_KEY
+            unset SPARKLE_PRIVATE_KEY || true
           }
           trap cleanup_sparkle_key EXIT
 
-          # Generate appcast with signature
           "${SPARKLE_BIN}" \
             --ed-key-file "$KEY_PATH" \
             --download-url-prefix "$DOWNLOAD_PREFIX/" \
             dist
 
-          if [ -f dist/appcast.xml ]; then
-            echo "✓ Appcast generated at dist/appcast.xml"
-          else
-            echo "❌ generate_appcast did not produce dist/appcast.xml"
-            ls dist
+          if [ ! -f dist/appcast.xml ]; then
+            echo "ERROR: generate_appcast did not produce dist/appcast.xml" >&2
+            ls dist >&2
             exit 1
           fi
 
+          echo "Appcast generated at dist/appcast.xml"
           head -n 10 dist/appcast.xml
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -341,30 +373,58 @@ jobs:
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Generate Checksums
         run: |
+          set -euo pipefail
           cd dist
-          shasum -a 256 *.dmg > checksums.txt
+          shasum -a 256 ./*.dmg > checksums.txt
           cat checksums.txt
-          echo "✓ Checksums generated"
+          echo "Checksums generated"
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Generate Release Notes
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       - name: Install git-cliff
+        env:
+          GIT_CLIFF_VERSION: "2.13.1"
+          GIT_CLIFF_SHA256_ARM64: "21547ae4a0421164070ab75c2522864ea5565858a011fabc5f583061b20f1226"
+          GIT_CLIFF_SHA256_X86_64: "6e60ae390d375cecb9d8008c49f0e724a8dfe40390b532ef5501e421d2cc8acb"
         run: |
-          brew install git-cliff
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) ARCH="aarch64"; CLIFF_SHA="$GIT_CLIFF_SHA256_ARM64" ;;
+            x86_64) ARCH="x86_64"; CLIFF_SHA="$GIT_CLIFF_SHA256_X86_64" ;;
+            *) echo "ERROR: Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          TOOLS_DIR="$RUNNER_TEMP/release-tools"
+          mkdir -p "$TOOLS_DIR"
+          ARCHIVE="$RUNNER_TEMP/git-cliff.tar.gz"
+          curl -fsSL -o "$ARCHIVE" \
+            "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/git-cliff-${GIT_CLIFF_VERSION}-${ARCH}-apple-darwin.tar.gz"
+          echo "${CLIFF_SHA}  ${ARCHIVE}" | shasum -a 256 -c -
+          tar -xzf "$ARCHIVE" -C "$TOOLS_DIR"
+          echo "$TOOLS_DIR/git-cliff-${GIT_CLIFF_VERSION}" >> "$GITHUB_PATH"
+          echo "git-cliff ${GIT_CLIFF_VERSION} installed (checksum verified)"
 
       - name: Get previous tag
         id: previoustag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          PREV_TAG=$(git tag --sort=-version:refname | grep -v "${GITHUB_REF#refs/tags/}" | head -n1)
-          echo "tag=${PREV_TAG:-$(git rev-list --max-parents=0 HEAD)}" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          PREV_TAG=$(git tag --merged HEAD --sort=-version:refname --list 'v*' | grep -Fxv "$TAG" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            git rev-parse -q --verify "refs/tags/$PREV_TAG" >/dev/null
+            echo "tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(git rev-list --max-parents=0 HEAD | head -n 1)" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Generate release notes
+        env:
+          CURRENT_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.previoustag.outputs.tag }}
         run: |
-          CURRENT_TAG=${GITHUB_REF#refs/tags/}
-          PREV_TAG=${{ steps.previoustag.outputs.tag }}
-
-          git cliff --config .github/cliff.toml --strip header --current ${PREV_TAG}..${CURRENT_TAG} > release_notes.md
+          set -euo pipefail
+          git cliff --config .github/cliff.toml --strip header --current "${PREV_TAG}..${CURRENT_TAG}" > release_notes.md
 
       # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
       #  Create GitHub Release
@@ -372,9 +432,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
+          tag_name: ${{ steps.version.outputs.tag }}
           name: Radioform v${{ steps.version.outputs.version }}
           draft: false
-          prerelease: ${{ contains(steps.version.outputs.version, 'beta') || contains(steps.version.outputs.version, 'alpha') }}
+          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           body_path: release_notes.md
           files: |
             dist/*.dmg
@@ -389,14 +450,36 @@ jobs:
       - name: Cleanup secrets from runner
         if: always()
         run: |
-          # Signing keychain
-          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/certificate.p12" 2>/dev/null || true
+          set -uo pipefail
+          ORIG_KEYCHAINS_FILE="$RUNNER_TEMP/original-keychains.txt"
+          if [ -s "$ORIG_KEYCHAINS_FILE" ]; then
+            RESTORE_KEYCHAINS=()
+            while read -r line; do
+              line="${line#\"}"
+              line="${line%\"}"
+              if [ -n "$line" ]; then
+                RESTORE_KEYCHAINS+=("$line")
+              fi
+            done < "$ORIG_KEYCHAINS_FILE"
+            if [ "${#RESTORE_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
 
-          # Sparkle private key (also scrubbed in Generate Sparkle Appcast trap; belt-and-suspenders)
+          # Signing keychain and certificate
+          if [ -n "${KEYCHAIN_PATH:-}" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          fi
+          shopt -s nullglob
+          for kc in "$RUNNER_TEMP"/app-signing-*.keychain-db; do
+            security delete-keychain "$kc" >/dev/null 2>&1 || true
+          done
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
+          # Sparkle private key (also scrubbed in Generate Sparkle Appcast trap)
           KEY_PATH="$RUNNER_TEMP/sparkle_ed25519.key"
           if [ -f "$KEY_PATH" ]; then
             dd if=/dev/zero of="$KEY_PATH" bs=1024 count=4 conv=notrunc status=none 2>/dev/null || true
             rm -f "$KEY_PATH"
           fi
-          echo "✓ Runner secret material cleaned up"
+          echo "Runner secret material cleaned up"

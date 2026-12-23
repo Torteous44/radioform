@@ -41,8 +41,8 @@ Radioform is built as a small set of focused components, each doing one job well
 
 Radioform is designed to be invisible:
 
-- Under 1% CPU usage on Apple Silicon
-- Zero added latency in the signal path
+- Very low CPU usage on Apple Silicon
+- Low-latency audio path (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring)
 - Clean, transparent audio with extremely low distortion
 
 ## Getting Started

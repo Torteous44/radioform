@@ -1,76 +1,142 @@
 #!/bin/bash
-set -e
-
 # Radioform Notarization Script
-# Submits the signed app to Apple for notarization
+# Submits a signed .app bundle or .dmg to Apple for notarization and staples it.
 
-APP_PATH="dist/Radioform.app"
-ZIP_PATH="dist/Radioform.zip"
+set -euo pipefail
+
+SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+cd "$PROJECT_ROOT"
+
+usage() {
+    cat <<EOF
+Usage: $0 [path/to/Radioform.app|path/to/Radioform.dmg]
+
+Environment:
+  APPLE_ID           Apple ID email
+  APPLE_ID_PASSWORD  App-specific password (not your Apple ID password)
+  APPLE_TEAM_ID      Apple Developer Team ID
+
+Credentials are stored in a temporary keychain profile and removed on exit.
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+TARGET="${1:-dist/Radioform.app}"
+case "$TARGET" in
+    /*) ;;
+    *) TARGET="$PROJECT_ROOT/$TARGET" ;;
+esac
 
 echo ""
-echo " Notarizing Radioform.app..."
+echo " Notarizing $TARGET..."
 echo ""
 echo "----------------------------------------"
 echo "  Checking Prerequisites"
 echo "----------------------------------------"
 
-# Check if app exists
-if [ ! -d "$APP_PATH" ]; then
-    echo "ERROR: $APP_PATH not found"
-    echo "   Run 'make bundle' and 'make sign' first"
+if [ ! -d "$TARGET" ] && [ ! -f "$TARGET" ]; then
+    echo "ERROR: $TARGET not found" >&2
+    echo "   Run 'make bundle' and 'make sign' first" >&2
     exit 1
 fi
 
-# Check for required environment variables
-if [ -z "$APPLE_ID" ]; then
-    echo "ERROR: APPLE_ID environment variable not set"
-    echo ""
-    echo "Set your Apple ID email:"
-    echo "  export APPLE_ID=\"your.email@example.com\""
-    echo ""
+case "$TARGET" in
+    *.app)
+        if [ ! -d "$TARGET" ]; then
+            echo "ERROR: $TARGET is not an app bundle directory" >&2
+            exit 1
+        fi
+        ;;
+    *.dmg)
+        if [ ! -f "$TARGET" ]; then
+            echo "ERROR: $TARGET is not a DMG file" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "ERROR: Expected a .app bundle or .dmg file, got: $TARGET" >&2
+        exit 1
+        ;;
+esac
+
+if [ -z "${APPLE_ID:-}" ]; then
+    echo "ERROR: APPLE_ID environment variable not set" >&2
+    echo "  export APPLE_ID=\"your.email@example.com\"" >&2
     exit 1
 fi
 
-if [ -z "$APPLE_ID_PASSWORD" ]; then
-    echo "ERROR: APPLE_ID_PASSWORD environment variable not set"
-    echo ""
-    echo "This must be an app-specific password, NOT your Apple ID password!"
-    echo "Create one at: https://appleid.apple.com/ -> Security -> App-Specific Passwords"
-    echo ""
-    echo "Then set it:"
-    echo "  export APPLE_ID_PASSWORD=\"xxxx-xxxx-xxxx-xxxx\""
-    echo ""
+if [ -z "${APPLE_ID_PASSWORD:-}" ]; then
+    echo "ERROR: APPLE_ID_PASSWORD environment variable not set" >&2
+    echo "  This must be an app-specific password, NOT your Apple ID password." >&2
+    echo "  Create one at: https://appleid.apple.com/ -> Security -> App-Specific Passwords" >&2
     exit 1
 fi
 
-if [ -z "$APPLE_TEAM_ID" ]; then
-    echo "ERROR: APPLE_TEAM_ID environment variable not set"
-    echo ""
-    echo "Find your Team ID at: https://developer.apple.com/account/ -> Membership"
-    echo "Or from your certificate: security find-identity -v -p codesigning"
-    echo ""
-    echo "Then set it:"
-    echo "  export APPLE_TEAM_ID=\"F3KSR2SF6L\""
-    echo ""
+if [ -z "${APPLE_TEAM_ID:-}" ]; then
+    echo "ERROR: APPLE_TEAM_ID environment variable not set" >&2
+    echo "  Find your Team ID at: https://developer.apple.com/account/ -> Membership" >&2
     exit 1
 fi
 
-echo "OK: App found: $APP_PATH"
+echo "OK: Target found: $TARGET"
 echo "OK: Apple ID: $APPLE_ID"
 echo "OK: Team ID: $APPLE_TEAM_ID"
 echo "OK: App-specific password: ****"
 
+# Store notary credentials in an isolated temporary keychain profile so the
+# password is not passed on every notarytool command line.
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/radioform-notary.XXXXXX")"
+KEYCHAIN_PATH="$TMP_DIR/notary.keychain-db"
+KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+PROFILE="radioform-notary-$$"
+SUBMIT_PATH=""
+
+cleanup() {
+    local status=$?
+    security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+    rm -rf "$TMP_DIR"
+    exit "$status"
+}
+trap cleanup EXIT
+
+security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+security set-keychain-settings -lut 3600 "$KEYCHAIN_PATH"
+security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
 echo ""
 echo "----------------------------------------"
-echo "  Creating ZIP Archive"
+echo "  Storing Notary Credentials"
 echo "----------------------------------------"
+xcrun notarytool store-credentials \
+    --apple-id "$APPLE_ID" \
+    --password "$APPLE_ID_PASSWORD" \
+    --team-id "$APPLE_TEAM_ID" \
+    --keychain "$KEYCHAIN_PATH" \
+    "$PROFILE" >/dev/null
 
-# Remove old zip if exists
-rm -f "$ZIP_PATH"
-
-# Create zip for notarization
-ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
-echo "OK: Created $ZIP_PATH"
+case "$TARGET" in
+    *.app)
+        echo ""
+        echo "----------------------------------------"
+        echo "  Creating ZIP Archive"
+        echo "----------------------------------------"
+        SUBMIT_PATH="$TMP_DIR/Radioform.zip"
+        ditto -c -k --keepParent "$TARGET" "$SUBMIT_PATH"
+        echo "OK: Created temporary ZIP"
+        ;;
+    *.dmg)
+        SUBMIT_PATH="$TARGET"
+        ;;
+esac
 
 echo ""
 echo "----------------------------------------"
@@ -80,22 +146,45 @@ echo ""
 echo "This may take a few minutes..."
 echo ""
 
-# Submit for notarization and wait for result
-xcrun notarytool submit "$ZIP_PATH" \
-    --apple-id "$APPLE_ID" \
-    --password "$APPLE_ID_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" \
-    --wait
+# Only stdout is JSON; let diagnostics on stderr go straight to the log.
+set +e
+SUBMIT_OUTPUT=$(xcrun notarytool submit \
+    --keychain-profile "$PROFILE" \
+    --keychain "$KEYCHAIN_PATH" \
+    --wait \
+    --output-format json \
+    "$SUBMIT_PATH")
+SUBMIT_RC=$?
+set -e
+printf '%s\n' "$SUBMIT_OUTPUT"
 
-# Check if notarization succeeded
-NOTARIZATION_RESULT=$?
+STATUS=$(printf '%s' "$SUBMIT_OUTPUT" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("status", ""))
+except Exception:
+    print("")
+' 2>/dev/null || true)
+SUBMISSION_ID=$(printf '%s' "$SUBMIT_OUTPUT" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("id", ""))
+except Exception:
+    print("")
+' 2>/dev/null || true)
 
-if [ $NOTARIZATION_RESULT -ne 0 ]; then
-    echo ""
-    echo "ERROR: Notarization failed!"
-    echo ""
-    echo "To see detailed logs, run:"
-    echo "  xcrun notarytool log <submission-id> --apple-id \"$APPLE_ID\" --password \"$APPLE_ID_PASSWORD\" --team-id \"$APPLE_TEAM_ID\""
+echo "Submission ID: ${SUBMISSION_ID:-unknown}"
+echo "Status: ${STATUS:-unknown}"
+
+if [ "$SUBMIT_RC" -ne 0 ] || [ "$STATUS" != "Accepted" ]; then
+    echo "ERROR: Notarization failed!" >&2
+    if [ -n "$SUBMISSION_ID" ]; then
+        echo "Notarization log:" >&2
+        xcrun notarytool log \
+            --keychain-profile "$PROFILE" \
+            --keychain "$KEYCHAIN_PATH" \
+            "$SUBMISSION_ID" || true
+    fi
     exit 1
 fi
 
@@ -103,31 +192,27 @@ echo ""
 echo "----------------------------------------"
 echo "  Stapling Notarization Ticket"
 echo "----------------------------------------"
-
-# Staple the notarization ticket to the app
-xcrun stapler staple "$APP_PATH"
-
-echo "OK: Notarization ticket stapled to app"
+xcrun stapler staple "$TARGET"
+xcrun stapler validate "$TARGET"
+echo "OK: Notarization ticket stapled"
 
 echo ""
 echo "----------------------------------------"
 echo "  Verifying Notarization"
 echo "----------------------------------------"
-
-# Verify the notarization
-spctl --assess -vv "$APP_PATH"
+case "$TARGET" in
+    *.app)
+        spctl --assess --type execute --verbose=4 "$TARGET"
+        ;;
+    *.dmg)
+        spctl --assess --type open --context context:primary-signature --verbose=4 "$TARGET"
+        ;;
+esac
 
 echo ""
 echo "----------------------------------------"
 echo "     Notarization Complete!"
 echo "----------------------------------------"
 echo ""
-echo "Your app is now notarized and ready for distribution!"
-echo "Location: $APP_PATH"
+echo "Notarized: $TARGET"
 echo ""
-echo "Next step: Create DMG for distribution"
-echo "  ./tools/create_dmg.sh"
-echo ""
-
-# Clean up zip
-rm -f "$ZIP_PATH"

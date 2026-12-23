@@ -79,6 +79,13 @@ if [ -f CHANGELOG.md ] && cmp -s "$TMP_FILE" CHANGELOG.md; then
     exit 0
 fi
 
+# Preserve the existing file mode (mktemp creates 0600 files)
+if [ -f CHANGELOG.md ]; then
+    CHANGELOG_MODE=$(stat -f '%Lp' CHANGELOG.md 2>/dev/null || stat -c '%a' CHANGELOG.md)
+    chmod "$CHANGELOG_MODE" "$TMP_FILE"
+else
+    chmod 644 "$TMP_FILE"
+fi
 mv "$TMP_FILE" CHANGELOG.md
 echo "OK: CHANGELOG.md updated"
 echo "Review changes and commit with: git add CHANGELOG.md && git commit -m 'docs: update changelog'"

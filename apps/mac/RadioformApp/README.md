@@ -2,13 +2,13 @@
 
 Menu bar app for Radioform on macOS. Built with SwiftUI + AppKit.
 
-Last reviewed: March 1, 2026.
+Last reviewed: December 23, 2026.
 
 ## Purpose
 
 `RadioformApp` is the control plane for Radioform:
 
-- Presents onboarding and settings UI.
+- Presents onboarding and the menu bar EQ controls.
 - Manages EQ and preset state.
 - Starts `RadioformHost` when needed.
 - Coordinates driver install/update prompts.
@@ -66,7 +66,9 @@ cd packages/host && swift build -c release
 
 - On first launch, onboarding is shown until completed.
 - On normal launch after onboarding, the app runs as a menu bar accessory app.
-- The app launches `RadioformHost` if it is not already running.
+- The app launches `RadioformHost` if it is not already running. If the installed driver uses a
+  different shared-memory protocol, the host waits until the driver is updated; until then sound
+  plays normally without EQ.
 - On app termination, cleanup runs and host processes are terminated.
 
 ## Data and State Paths
@@ -74,19 +76,20 @@ cd packages/host && swift build -c release
 - IPC preset file: `~/Library/Application Support/Radioform/preset.json`
 - User presets directory: `~/Library/Application Support/Radioform/Presets/`
 - App log: `~/Library/Logs/Radioform/app.log`
+- Host log: `~/Library/Logs/Radioform/host.log`
 - Driver install target: `/Library/Audio/Plug-Ins/HAL/RadioformDriver.driver`
 
 ## Developer Flags and Environment
 
 - `--reset-onboarding`: clears onboarding state before app startup.
 - `RADIOFORM_ROOT`: optional root path used during host binary discovery.
-- `ENABLE_LIQUID_GLASS=1`: forces `LIQUID_GLASS_AVAILABLE` compile define in `Package.swift`.
+- Development resource/host discovery walks upward from the executable and current directory
+  looking for `packages/host/Package.swift`, and checks SwiftPM `.build` layouts
+  (`<triple>/debug`, `<triple>/release`, `debug`, `release`, `universal/release`).
 
 ## Test Utility
 
-`test-presets.sh` cycles bundled presets by writing each one to:
-
-`~/Library/Application Support/Radioform/preset.json`
+`test-presets.sh` cycles all JSON presets in `Sources/Resources/Presets/` by atomically writing each one to `~/Library/Application Support/Radioform/preset.json` and posting the `com.radioform.preset.changed` Darwin notification. It backs up the existing live preset and restores it when the script exits.
 
 Run:
 

@@ -3,6 +3,7 @@ import AppKit
 
 struct TenBandEQ: View {
     @ObservedObject private var presetManager = PresetManager.shared
+    @ObservedObject private var bandValues = PresetManager.shared.bandValues
 
     let displayOrder = [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 
@@ -47,13 +48,13 @@ struct TenBandEQ: View {
                             VerticalSlider(
                                 value: index < 10
                                     ? Binding(
-                                        get: { presetManager.currentBands[index] },
+                                        get: { bandValues.gains[index] },
                                         set: { newValue in
                                             presetManager.updateBand(index: index, gainDb: newValue)
                                         }
                                     )
                                     : Binding(
-                                        get: { presetManager.currentPreampDb },
+                                        get: { bandValues.preampDb },
                                         set: { newValue in
                                             presetManager.updatePreamp(gainDb: newValue)
                                         }
@@ -67,7 +68,7 @@ struct TenBandEQ: View {
                             .frame(width: 20, height: 100)
 
                             // Frequency label
-                            Text(index == 10 ? "Pre" : formatFrequency(presetManager.currentFrequencies[index]))
+                            Text(index == 10 ? "Pre" : formatFrequency(bandValues.frequencies[index]))
                             .font(.system(size: 9))
                             .foregroundColor(index == 10 ? .accentColor.opacity(0.7) : .secondary)
                             .frame(minWidth: 22)
@@ -89,7 +90,7 @@ struct TenBandEQ: View {
                 Group {
                     if let focusedIndex = presetManager.focusedBandIndex, focusedIndex < 10 {
                         ScrollWheelReceiver { delta in
-                            let currentQ = presetManager.currentQFactors[focusedIndex]
+                            let currentQ = bandValues.qFactors[focusedIndex]
                             let newQ = currentQ + Float(delta) * 0.1
                             presetManager.updateBandQ(index: focusedIndex, qFactor: newQ)
                         }
@@ -224,13 +225,14 @@ struct VerticalSlider: View {
                     DragGesture(minimumDistance: 1)
                         .onChanged { gesture in
                             let rangeSpan = range.upperBound - range.lowerBound
-                            let knobCenterX = Float(knobSize / 2)
-                            let mouseDistanceX = abs(Float(gesture.location.x) - knobCenterX)
+                            // Precise mode is based on horizontal movement relative to the drag start,
+                            // not the cursor's x position inside the narrow slider view.
+                            let horizontalTranslation = abs(Float(gesture.translation.width))
 
                             isDragging = true
-                            if mouseDistanceX > preciseThresholdX {
+                            if horizontalTranslation > preciseThresholdX {
                                 isPreciseDrag = true
-                            } else if mouseDistanceX < preciseExitThresholdX {
+                            } else if horizontalTranslation < preciseExitThresholdX {
                                 isPreciseDrag = false
                             }
                             let multiplier: Float = isPreciseDrag ? preciseFactor : 1

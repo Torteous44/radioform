@@ -3,7 +3,7 @@ import AppKit
 
 /// Window for prompting driver updates
 class DriverUpdateWindow: NSWindow {
-	init(currentVersion: String, newVersion: String, onUpdate: @escaping () -> Void, onDismiss: @escaping () -> Void) {
+	init(currentVersion: String, newVersion: String, isRequired: Bool, onUpdate: @escaping () -> Void, onDismiss: @escaping () -> Void) {
 		super.init(
 			contentRect: NSRect(x: 0, y: 0, width: 400, height: 180),
 			styleMask: [.titled, .closable],
@@ -17,6 +17,7 @@ class DriverUpdateWindow: NSWindow {
 			rootView: DriverUpdateView(
 				currentVersion: currentVersion,
 				newVersion: newVersion,
+				isRequired: isRequired,
 				onUpdate: onUpdate,
 				onDismiss: onDismiss
 			)
@@ -27,6 +28,8 @@ class DriverUpdateWindow: NSWindow {
 struct DriverUpdateView: View {
 	let currentVersion: String
 	let newVersion: String
+	/// The EQ cannot run with the installed driver.
+	let isRequired: Bool
 	let onUpdate: () -> Void
 	let onDismiss: () -> Void
 
@@ -63,7 +66,9 @@ struct DriverUpdateView: View {
 			.cornerRadius(8)
 
 			// Info message
-			Text("Requires administrator privileges")
+			Text(isRequired
+				? "EQ is off until you update. Requires administrator privileges."
+				: "Requires administrator privileges")
 				.font(.caption)
 				.foregroundColor(.secondary)
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import RadioformAppCore
 
 /// Main onboarding view showing the envelope interface
 struct OnboardingView: View {
@@ -94,6 +95,7 @@ private struct SkeuomorphicEnvelopeView: View {
 
     // Driver installation
     @StateObject private var installer = DriverInstaller()
+    @State private var isInstalling = false
 
     // Envelope colors
     private let envelopeCream = Color(red: 0.98, green: 0.96, blue: 0.91)
@@ -258,7 +260,7 @@ private struct SkeuomorphicEnvelopeView: View {
             .padding(.leading, 32)
 
             // Top-right: Stamp
-            if let stampImage = loadImage(named: "RadioformTopRight") {
+            if let stampImage = Self.stampImage {
                 Image(nsImage: stampImage)
                     .resizable()
                     .scaledToFit()
@@ -269,7 +271,7 @@ private struct SkeuomorphicEnvelopeView: View {
             }
 
             // Bottom-left: Logo
-            if let logoImage = loadImage(named: "RadioformBottomRight") {
+            if let logoImage = Self.logoImage {
                 Image(nsImage: logoImage)
                     .resizable()
                     .scaledToFit()
@@ -439,6 +441,7 @@ private struct SkeuomorphicEnvelopeView: View {
                         }
                         .keyboardShortcut(.return)
                         .buttonStyle(.plain)
+                        .disabled(isInstalling)
                     }
 
                     if installer.state.isFailed {
@@ -451,6 +454,7 @@ private struct SkeuomorphicEnvelopeView: View {
                         }
                         .keyboardShortcut(.return)
                         .buttonStyle(.plain)
+                        .disabled(isInstalling)
                     }
                 }
             }
@@ -458,7 +462,7 @@ private struct SkeuomorphicEnvelopeView: View {
         .padding(32)
         .onAppear {
             // Check if driver is already installed (fast file check)
-            if installer.isDriverInstalled() {
+            if VersionManager.isDriverInstalled() {
                 installer.state = .complete
                 installer.progress = 1.0
             }
@@ -466,15 +470,17 @@ private struct SkeuomorphicEnvelopeView: View {
     }
 
     private func installDriver() {
-        Task {
+        // Synchronous main-thread guard: double-clicks must not spawn concurrent installs.
+        guard !isInstalling, !installer.state.isComplete else { return }
+        isInstalling = true
+        Task { @MainActor in
             do {
                 try await installer.installDriver()
+                isInstalling = false
                 // Installation complete - UI will update to show instructions
-                // User must click "Close" to finish onboarding
             } catch {
-                await MainActor.run {
-                    installer.state = .failed(error.localizedDescription)
-                }
+                isInstalling = false
+                installer.state = .failed(error.localizedDescription)
             }
         }
     }
@@ -485,11 +491,21 @@ private struct SkeuomorphicEnvelopeView: View {
         return .custom("American Typewriter", size: size)
     }
 
-    private func loadImage(named: String) -> NSImage? {
-        // Resources are packaged into the app bundle during bundling
+    // Decode onboarding PNGs once and reuse them across body evaluations.
+    private static let stampImage: NSImage? = loadImage(named: "RadioformTopRight")
+    private static let logoImage: NSImage? = loadImage(named: "RadioformBottomRight")
+
+    private static func loadImage(named: String) -> NSImage? {
         if let url = Bundle.main.url(forResource: named, withExtension: "png"),
            let image = NSImage(contentsOf: url) {
             return image
+        }
+        if let resourcePath = Bundle.main.resourcePath {
+            let path = "\(resourcePath)/\(named).png"
+            if FileManager.default.fileExists(atPath: path),
+               let image = NSImage(contentsOfFile: path) {
+                return image
+            }
         }
         return nil
     }

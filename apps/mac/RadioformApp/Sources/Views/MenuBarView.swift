@@ -1,22 +1,39 @@
 import SwiftUI
+import RadioformAppCore
 
 private let radioformLogo: NSImage? = {
+    let fileManager = FileManager.default
+    var candidates: [URL] = []
+
     if let url = Bundle.main.url(
         forResource: "radioformlogo",
         withExtension: "svg"
     ) {
-        return NSImage(contentsOf: url)
+        candidates.append(url)
     }
 
-    guard let url = Bundle.module.url(
-        forResource: "radioformlogo",
-        withExtension: "svg",
-        subdirectory: "Resources"
-    ) else {
-        return nil
+    if let resourcePath = Bundle.main.resourcePath {
+        candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("radioformlogo.svg"))
+        candidates.append(URL(fileURLWithPath: resourcePath).appendingPathComponent("Resources/radioformlogo.svg"))
     }
 
-    return NSImage(contentsOf: url)
+    if let found = PathDiscovery.findResourceUpward(
+        relativePaths: [
+            "apps/mac/RadioformApp/Sources/Resources/radioformlogo.svg",
+            "Sources/Resources/radioformlogo.svg"
+        ],
+        executableURL: Bundle.main.executableURL,
+        cwdDirectory: FileManager.default.currentDirectoryPath
+    ) {
+        candidates.append(found)
+    }
+
+    for url in candidates where fileManager.fileExists(atPath: url.path) {
+        if let image = NSImage(contentsOf: url) {
+            return image
+        }
+    }
+    return nil
 }()
 
 struct MenuBarView: View {
@@ -44,15 +61,16 @@ struct MenuBarView: View {
                             set: { newValue in
                                 if presetManager.isEnabled != newValue {
                                     if newValue {
-                                        // Turning ON: if there's a preset selected, reapply it
-                                        if let preset = presetManager.currentPreset {
+                                        // Turning ON: if there's a preset selected, reapply it with bypass cleared
+                                        if var preset = presetManager.currentPreset {
+                                            preset.bypass = false
                                             presetManager.isEnabled = true
                                             presetManager.applyPreset(preset)
                                         } else {
                                             presetManager.toggleEnabled()
                                         }
                                     } else {
-                                        // Turning OFF: collapse dropdown and toggle
+                                        // Turning OFF: collapse dropdown, keep band data and set bypass
                                         showPresets = false
                                         presetManager.toggleEnabled()
                                     }
@@ -77,7 +95,9 @@ struct MenuBarView: View {
                     if let focusedIndex = presetManager.focusedBandIndex {
                         if focusedIndex < 10 {
                             // Per-band controls: filter type, frequency, Q factor
+                            // The id resets in-progress text edits when focus moves to another band.
                             BandControls(bandIndex: focusedIndex)
+                                .id(focusedIndex)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 6)
                         } else {
@@ -105,11 +125,9 @@ struct MenuBarView: View {
                                 onDelete: { preset in
                                     do {
                                         try presetManager.deletePreset(preset)
-                                        if preset.id == presetManager.currentPreset?.id {
-                                            presetManager.currentPreset = nil
-                                        }
                                     } catch {
                                         print("Failed to delete preset: \(error)")
+                                        presetManager.lastErrorMessage = error.localizedDescription
                                     }
                                 }
                             )
@@ -117,6 +135,17 @@ struct MenuBarView: View {
                             .padding(.bottom, 6)
                         }
                     }
+                }
+
+                // Surface preset save/delete errors
+                if let errorMessage = presetManager.lastErrorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 10))
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 2)
                 }
 
                 // Footer
@@ -134,35 +163,36 @@ struct PresetDropdown: View {
     @ObservedObject private var presetManager = PresetManager.shared
     @Binding var isExpanded: Bool
     @State private var isHovered = false
-    
+
     // Editing state
     @State private var editingName: String = ""
     @State private var showSavedFeedback: Bool = false
+    @State private var saveErrorMessage: String? = nil
     @FocusState private var isNameFieldFocused: Bool
-    
+
     // MARK: - Computed Properties
-    
+
     /// True when a saved preset is selected and enabled
     private var hasSelectedPreset: Bool {
         presetManager.currentPreset != nil && presetManager.isEnabled
     }
-    
+
     /// True when user has modified EQ bands (custom unsaved state)
     private var isCustomPreset: Bool {
         presetManager.isCustomPreset && presetManager.isEnabled
     }
-    
+
     /// True when current preset is a user-created custom preset
     private var isCurrentPresetCustom: Bool {
         guard let currentPreset = presetManager.currentPreset else { return false }
         return presetManager.userPresets.contains { $0.id == currentPreset.id }
     }
-    
+
     /// True when in editing mode
     private var isEditing: Bool {
         presetManager.isEditingPresetName
     }
-    
+
     /// Icon name: plus for unsaved custom, person.fill for saved custom preset, music.note for bundled preset
     private var leftIconName: String {
         if isCustomPreset {
@@ -173,7 +203,7 @@ struct PresetDropdown: View {
             return "music.note"
         }
     }
-    
+
     /// Display name: "Double click to add preset" when custom, preset name otherwise
     private var displayName: String {
         if isCustomPreset {
@@ -182,12 +212,12 @@ struct PresetDropdown: View {
             return presetManager.currentPreset?.name ?? PresetManager.customPresetName
         }
     }
-    
+
     /// Check if current editing name is valid for saving
     private var isValidPresetName: Bool {
         presetManager.validatePresetName(editingName)
     }
-    
+
     /// Save button text based on state
     private var saveButtonText: String {
         if showSavedFeedback {
@@ -198,187 +228,209 @@ struct PresetDropdown: View {
             return "Save"
         }
     }
-    
+
     /// Circle color: blue for saved preset, gray otherwise
     private var circleColor: Color {
         hasSelectedPreset ? Color.accentColor : Color(NSColor.separatorColor).opacity(0.5)
     }
-    
+
     var body: some View {
-        HStack(spacing: 10) {
-            // Left element: Circle icon OR X button (when editing)
-            ZStack {
-                if isEditing {
-                    // X button to cancel editing
-                    Button {
-                        cancelEditing()
-                    } label: {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                // Left element: Circle icon OR X button (when editing)
+                ZStack {
+                    if isEditing {
+                        // X button to cancel editing
+                        Button {
+                            cancelEditing()
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(NSColor.separatorColor).opacity(0.5))
+                                    .frame(width: 28, height: 28)
+
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.scale.combined(with: .opacity))
+                    } else {
+                        // Circle icon (music.note or plus)
                         ZStack {
                             Circle()
-                                .fill(Color(NSColor.separatorColor).opacity(0.5))
+                                .fill(circleColor)
                                 .frame(width: 28, height: 28)
 
-                            Image(systemName: "xmark")
+                            Image(systemName: leftIconName)
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(hasSelectedPreset ? .white : .secondary)
                         }
-                    }
-                    .buttonStyle(.plain)
-                    .transition(.scale.combined(with: .opacity))
-                } else {
-                    // Circle icon (music.note or plus)
-                    ZStack {
-                        Circle()
-                            .fill(circleColor)
-                            .frame(width: 28, height: 28)
-
-                        Image(systemName: leftIconName)
-                            .font(.system(size: 13, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(hasSelectedPreset ? .white : .secondary)
-                    }
-                    .gesture(
-                        TapGesture()
-                            .onEnded {
-                                if isCustomPreset {
-                                    startEditing()
+                        .gesture(
+                            TapGesture()
+                                .onEnded {
+                                    if isCustomPreset {
+                                        startEditing()
+                                    }
                                 }
-                            }
-                    )
-                    .transition(.scale.combined(with: .opacity))
+                        )
+                        .transition(.scale.combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.easeInOut(duration: 0.2), value: isEditing)
+                .animation(.easeInOut(duration: 0.2), value: isEditing)
 
-            // Text or TextField based on editing state
-            if isEditing {
-                TextField("Preset Name", text: $editingName)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundColor(.primary)
-                    .focused($isNameFieldFocused)
-                    .onSubmit {
-                        if isValidPresetName {
+                // Text or TextField based on editing state
+                if isEditing {
+                    TextField("Preset Name", text: $editingName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(.primary)
+                        .focused($isNameFieldFocused)
+                        .onSubmit {
                             savePreset()
                         }
-                    }
-                    .onExitCommand {
-                        cancelEditing()
-                    }
-                    .onChange(of: editingName) { newValue in
-                        // Limit to 64 characters
-                        if newValue.count > 64 {
-                            editingName = String(newValue.prefix(64))
+                        .onExitCommand {
+                            cancelEditing()
                         }
-                    }
-            } else {
-                // Text area - double tap enters editing (when custom), single tap handled by row
-                Text(displayName)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundColor(isCustomPreset ? Color(NSColor.tertiaryLabelColor) : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onTapGesture(count: 2) {
-                        if isCustomPreset {
-                            startEditing()
+                        .onChange(of: editingName) { newValue in
+                            // Limit to 63 UTF-8 bytes without splitting a character
+                            let truncated = PresetValidation.truncateUTF8(
+                                newValue,
+                                maxBytes: PresetValidation.maxNameUTF8Bytes
+                            )
+                            if truncated != newValue {
+                                editingName = truncated
+                            }
                         }
-                    }
-            }
-
-            Spacer()
-
-            // Right element: Save button (when editing) OR chevron (when not editing)
-            if isEditing {
-                // Save button (rounded rectangle)
-                Button {
-                    if isValidPresetName && !presetManager.isSavingPreset {
-                        savePreset()
-                    }
-                } label: {
-                    Text(saveButtonText)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(isValidPresetName ? .white : Color(NSColor.tertiaryLabelColor))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isValidPresetName ? Color.accentColor : Color(NSColor.separatorColor).opacity(0.5))
-                        )
+                } else {
+                    // Text area - double tap enters editing (when custom), single tap handled by row
+                    Text(displayName)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundColor(isCustomPreset ? Color(NSColor.tertiaryLabelColor) : .primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onTapGesture(count: 2) {
+                            if isCustomPreset {
+                                startEditing()
+                            }
+                        }
                 }
-                .buttonStyle(.plain)
-                .disabled(!isValidPresetName || presetManager.isSavingPreset)
-            } else {
-                // Chevron icon (not a button - tap handled by row)
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(Color(NSColor.tertiaryLabelColor))
+
+                Spacer()
+
+                // Right element: Save button (when editing) OR chevron (when not editing)
+                if isEditing {
+                    // Save button (rounded rectangle)
+                    Button {
+                        savePreset()
+                    } label: {
+                        Text(saveButtonText)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(isValidPresetName ? .white : Color(NSColor.tertiaryLabelColor))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isValidPresetName ? Color.accentColor : Color(NSColor.separatorColor).opacity(0.5))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isValidPresetName || presetManager.isSavingPreset || showSavedFeedback)
+                } else {
+                    // Chevron icon (not a button - tap handled by row)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(Color(NSColor.tertiaryLabelColor))
+                }
             }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovered ? Color(NSColor.separatorColor).opacity(0.5) : Color.clear)
-        )
-        .onTapGesture {
-            // Tapping anywhere on the row toggles dropdown (when not editing)
-            if !isEditing {
-                isExpanded.toggle()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? Color(NSColor.separatorColor).opacity(0.5) : Color.clear)
+            )
+            .onTapGesture {
+                // Tapping anywhere on the row toggles dropdown (when not editing)
+                if !isEditing {
+                    isExpanded.toggle()
+                }
             }
-        }
-        .onHover { hovering in
-            isHovered = hovering
+            .onHover { hovering in
+                isHovered = hovering
+            }
+
+            if let errorMessage = saveErrorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 10))
+                    .foregroundColor(.red)
+                    .multilineTextAlignment(.leading)
+                    .padding(.horizontal, 10)
+            }
         }
         .onChange(of: isNameFieldFocused) { focused in
-            // Cancel editing if user clicks away
+            // Cancel editing if user clicks away (but not while saving or showing Saved feedback)
             if !focused && isEditing && !presetManager.isSavingPreset && !showSavedFeedback {
                 cancelEditing()
             }
         }
     }
-    
+
     // MARK: - Actions
-    
+
     private func startEditing() {
         editingName = ""
+        saveErrorMessage = nil
+        showSavedFeedback = false
+        presetManager.lastErrorMessage = nil
         presetManager.isEditingPresetName = true
         isExpanded = false
-        
+
         // Delay focus to allow UI to update
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             isNameFieldFocused = true
         }
     }
-    
+
     private func cancelEditing() {
         presetManager.isEditingPresetName = false
         editingName = ""
         isNameFieldFocused = false
         showSavedFeedback = false
+        saveErrorMessage = nil
     }
-    
+
+    private func finishEditing() {
+        showSavedFeedback = false
+        presetManager.isEditingPresetName = false
+        editingName = ""
+        isNameFieldFocused = false
+    }
+
     private func savePreset() {
-        guard isValidPresetName else { return }
-        
-        Task {
-            presetManager.isSavingPreset = true
-            
+        guard isValidPresetName, !presetManager.isSavingPreset, !showSavedFeedback else { return }
+
+        saveErrorMessage = nil
+        presetManager.lastErrorMessage = nil
+        presetManager.isSavingPreset = true
+        let requestedName = editingName
+
+        Task { @MainActor in
             do {
-                try await presetManager.saveCustomPreset(name: editingName)
+                try await presetManager.saveCustomPreset(name: requestedName)
                 presetManager.isSavingPreset = false
-                
-                // Show "Saved" feedback
+                // Keep editing visible briefly so the "Saved" feedback can be seen.
                 showSavedFeedback = true
-                
-                // After brief delay, exit editing and show the new preset
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    showSavedFeedback = false
-                    presetManager.isEditingPresetName = false
-                    editingName = ""
-                    isNameFieldFocused = false
+                try? await Task.sleep(nanoseconds: 750_000_000)
+                if showSavedFeedback {
+                    finishEditing()
                 }
             } catch {
                 presetManager.isSavingPreset = false
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                saveErrorMessage = message
+                presetManager.lastErrorMessage = message
                 print("Failed to save preset: \(error)")
             }
         }
@@ -484,8 +536,11 @@ struct MenuItemButton: View {
 struct BandControls: View {
     let bandIndex: Int
     @ObservedObject private var presetManager = PresetManager.shared
+    @ObservedObject private var bandValues = PresetManager.shared.bandValues
     @State private var isEditingFreq = false
     @State private var isEditingQ = false
+    @State private var isCancellingFreq = false
+    @State private var isCancellingQ = false
     @State private var freqText = ""
     @State private var qText = ""
     @FocusState private var freqFieldFocused: Bool
@@ -515,26 +570,73 @@ struct BandControls: View {
 
     /// Convert frequency (20–20000) to slider position (0–1) using log scale
     private func freqToPosition(_ freq: Float) -> Double {
-        Double(log(freq / 20) / log(1000))
+        let clamped = min(max(freq, 20), 20000)
+        let position = Double(log(clamped / 20) / log(1000))
+        return min(max(position, 0.0), 1.0)
     }
 
     /// Convert slider position (0–1) to frequency (20–20000) using log scale
     private func positionToFreq(_ position: Double) -> Float {
-        20 * pow(1000, Float(position))
+        let clamped = min(max(position, 0.0), 1.0)
+        return 20 * pow(1000, Float(clamped))
+    }
+
+    private func beginFreqEditing() {
+        freqText = formatFrequency(bandValues.frequencies[bandIndex])
+        isCancellingFreq = false
+        isEditingFreq = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            freqFieldFocused = true
+        }
     }
 
     private func commitFreq() {
+        guard isEditingFreq else { return }
+        isEditingFreq = false
+        defer { freqFieldFocused = false }
+        if isCancellingFreq {
+            isCancellingFreq = false
+            return
+        }
         if let hz = parseFrequency(freqText) {
             presetManager.updateBandFrequency(index: bandIndex, frequencyHz: hz)
         }
+    }
+
+    private func cancelFreqEditing() {
+        isCancellingFreq = true
         isEditingFreq = false
+        freqFieldFocused = false
+        freqText = ""
+    }
+
+    private func beginQEditing() {
+        qText = String(format: "%.2f", bandValues.qFactors[bandIndex])
+        isCancellingQ = false
+        isEditingQ = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            qFieldFocused = true
+        }
     }
 
     private func commitQ() {
+        guard isEditingQ else { return }
+        isEditingQ = false
+        defer { qFieldFocused = false }
+        if isCancellingQ {
+            isCancellingQ = false
+            return
+        }
         if let q = Float(qText.trimmingCharacters(in: .whitespaces)) {
             presetManager.updateBandQ(index: bandIndex, qFactor: q)
         }
+    }
+
+    private func cancelQEditing() {
+        isCancellingQ = true
         isEditingQ = false
+        qFieldFocused = false
+        qText = ""
     }
 
     var body: some View {
@@ -555,7 +657,7 @@ struct BandControls: View {
 
                 HStack(spacing: 4) {
                     ForEach(FilterType.allCases, id: \.self) { type in
-                        let isSelected = presetManager.currentFilterTypes[bandIndex] == type
+                        let isSelected = bandValues.filterTypes[bandIndex] == type
                         Button {
                             presetManager.updateBandFilterType(index: bandIndex, filterType: type)
                         } label: {
@@ -591,7 +693,7 @@ struct BandControls: View {
 
                 Slider(
                     value: Binding(
-                        get: { freqToPosition(presetManager.currentFrequencies[bandIndex]) },
+                        get: { freqToPosition(bandValues.frequencies[bandIndex]) },
                         set: { presetManager.updateBandFrequency(index: bandIndex, frequencyHz: positionToFreq($0)) }
                     ),
                     in: 0...1
@@ -605,20 +707,16 @@ struct BandControls: View {
                         .multilineTextAlignment(.leading)
                         .focused($freqFieldFocused)
                         .onSubmit { commitFreq() }
-                        .onExitCommand { isEditingFreq = false }
+                        .onExitCommand { cancelFreqEditing() }
                         .onChange(of: freqFieldFocused) { focused in
-                            if !focused { commitFreq() }
+                            if !focused && isEditingFreq { commitFreq() }
                         }
                 } else {
-                    Text("\(formatFrequency(presetManager.currentFrequencies[bandIndex])) Hz")
+                    Text("\(formatFrequency(bandValues.frequencies[bandIndex])) Hz")
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(.primary)
                         .onTapGesture {
-                            freqText = formatFrequency(presetManager.currentFrequencies[bandIndex])
-                            isEditingFreq = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                freqFieldFocused = true
-                            }
+                            beginFreqEditing()
                         }
                 }
             }
@@ -638,7 +736,7 @@ struct BandControls: View {
 
                 Slider(
                     value: Binding(
-                        get: { Double(presetManager.currentQFactors[bandIndex]) },
+                        get: { Double(bandValues.qFactors[bandIndex]) },
                         set: { presetManager.updateBandQ(index: bandIndex, qFactor: Float($0)) }
                     ),
                     in: 0.1...10.0
@@ -652,20 +750,16 @@ struct BandControls: View {
                         .multilineTextAlignment(.leading)
                         .focused($qFieldFocused)
                         .onSubmit { commitQ() }
-                        .onExitCommand { isEditingQ = false }
+                        .onExitCommand { cancelQEditing() }
                         .onChange(of: qFieldFocused) { focused in
-                            if !focused { commitQ() }
+                            if !focused && isEditingQ { commitQ() }
                         }
                 } else {
-                    Text(String(format: "%.2f", presetManager.currentQFactors[bandIndex]))
+                    Text(String(format: "%.2f", bandValues.qFactors[bandIndex]))
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundColor(.primary)
                         .onTapGesture {
-                            qText = String(format: "%.2f", presetManager.currentQFactors[bandIndex])
-                            isEditingQ = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                qFieldFocused = true
-                            }
+                            beginQEditing()
                         }
                 }
             }
@@ -677,11 +771,12 @@ struct BandControls: View {
 
 struct LimiterControls: View {
     @ObservedObject private var presetManager = PresetManager.shared
+    @ObservedObject private var bandValues = PresetManager.shared.bandValues
 
     var body: some View {
         HStack(spacing: 10) {
             Toggle("", isOn: Binding(
-                get: { presetManager.currentLimiterEnabled },
+                get: { bandValues.limiterEnabled },
                 set: { presetManager.updateLimiterEnabled($0) }
             ))
             .toggleStyle(.switch)
@@ -694,14 +789,14 @@ struct LimiterControls: View {
 
             Spacer()
 
-            Text(String(format: "%.1f dB", presetManager.currentLimiterThresholdDb))
+            Text(String(format: "%.1f dB", bandValues.limiterThresholdDb))
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)
                 .frame(width: 50, alignment: .trailing)
 
             Slider(
                 value: Binding(
-                    get: { Double(presetManager.currentLimiterThresholdDb) },
+                    get: { Double(bandValues.limiterThresholdDb) },
                     set: { presetManager.updateLimiterThreshold(db: Float($0)) }
                 ),
                 in: -6.0...0.0

@@ -13,10 +13,10 @@ struct PhysicalDevice {
 }
 
 class DeviceDiscovery {
+    /// Enumerate physical output devices. Logging is intentionally left to the
+    /// caller so device-list changes only log one line per added/removed device.
     func enumeratePhysicalDevices() -> [PhysicalDevice] {
         var devices: [PhysicalDevice] = []
-
-        print("[DeviceEnum] ===== ENUMERATING AUDIO DEVICES =====")
 
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -32,13 +32,10 @@ class DeviceDiscovery {
             nil,
             &dataSize
         ) == noErr else {
-            print("[DeviceEnum] ERROR: Failed to get device list size")
             return devices
         }
 
         let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
-        print("[DeviceEnum] Found \(deviceCount) total audio devices")
-
         var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
 
         guard AudioObjectGetPropertyData(
@@ -49,69 +46,41 @@ class DeviceDiscovery {
             &dataSize,
             &deviceIDs
         ) == noErr else {
-            print("[DeviceEnum] ERROR: Failed to get device list")
             return devices
         }
 
-        for (index, deviceID) in deviceIDs.enumerated() {
-            print("[DeviceEnum] --- Checking device \(index + 1)/\(deviceCount) (ID: \(deviceID)) ---")
-
-            guard let name = getDeviceName(deviceID) else {
-                print("[DeviceEnum] ✗ SKIP: Failed to get device name")
+        for deviceID in deviceIDs {
+            guard let name = getDeviceName(deviceID),
+                  let uid = getDeviceUID(deviceID) else {
                 continue
             }
 
-            print("[DeviceEnum]   Name: \(name)")
-
-            if name.contains("Radioform") || name.contains("Netcat") {
-                print("[DeviceEnum] ✗ SKIP: Radioform/Netcat device")
+            // Exclude Radioform proxy devices by UID suffix, and Netcat's
+            // virtual device by name or UID.
+            if ProxyUID.isProxyUID(uid) {
                 continue
             }
-
-            guard let uid = getDeviceUID(deviceID) else {
-                print("[DeviceEnum] ✗ SKIP: Failed to get device UID")
+            if name.contains("Netcat") || uid.lowercased().contains("netcat") {
                 continue
             }
-
-            print("[DeviceEnum]   UID: \(uid)")
 
             let manufacturer = getDeviceManufacturer(deviceID)
-            print("[DeviceEnum]   Manufacturer: \(manufacturer)")
 
             guard let transportType = getDeviceTransportType(deviceID) else {
-                print("[DeviceEnum] ✗ SKIP: Failed to get transport type")
                 continue
             }
-
-            let transportName = transportTypeName(transportType)
-            print("[DeviceEnum]   Transport: \(transportName) (0x\(String(transportType, radix: 16)))")
 
             if transportType == kAudioDeviceTransportTypeVirtual ||
                transportType == kAudioDeviceTransportTypeAggregate {
-                print("[DeviceEnum] ✗ SKIP: Virtual or aggregate device")
                 continue
             }
 
-            let hasStreams = deviceHasOutputStreams(deviceID)
-            print("[DeviceEnum]   Output streams: \(hasStreams ? "Yes" : "No")")
-
-            guard hasStreams else {
-                print("[DeviceEnum] ✗ SKIP: No output streams")
+            guard deviceHasOutputStreams(deviceID) else {
                 continue
             }
 
             // Enhanced validation for issue #34 - detect non-functional devices
             let validation = validateDevice(deviceID, transportType: transportType)
-            print("[DeviceEnum]   Validation: \(validation.valid ? "PASSED" : "FAILED")")
-            if let reason = validation.reason {
-                print("[DeviceEnum]   Validation note: \(reason)")
-            }
-
-            if validation.valid {
-                print("[DeviceEnum] ✓ ACCEPTED: Adding to device list")
-            } else {
-                print("[DeviceEnum] ⚠ ACCEPTED WITH WARNING: Device may not work properly")
-            }
 
             devices.append(PhysicalDevice(
                 id: deviceID,
@@ -125,8 +94,6 @@ class DeviceDiscovery {
             ))
         }
 
-        let validatedCount = devices.filter { $0.validationPassed }.count
-        print("[DeviceEnum] ===== ENUMERATION COMPLETE: \(devices.count) devices accepted (\(validatedCount) validated) =====")
         return devices
     }
 

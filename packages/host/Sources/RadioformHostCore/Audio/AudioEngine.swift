@@ -7,6 +7,10 @@ class AudioEngine {
     private let registry: DeviceRegistry
     private var outputUnit: AudioUnit?
     private var currentDeviceID: AudioDeviceID?
+    /// True between start() and stop(). The unit's own IsRunning flag is not used
+    /// for this: it can drop when the device it plays to is unplugged, and output
+    /// still has to resume on the next device.
+    private var shouldRun = false
 
     init(renderer: AudioRenderer, registry: DeviceRegistry) {
         self.renderer = renderer
@@ -132,9 +136,11 @@ class AudioEngine {
         guard status == noErr else {
             throw AudioEngineError.startFailed(status)
         }
+        shouldRun = true
     }
 
     func stop() {
+        shouldRun = false
         guard let unit = outputUnit else { return }
 
         print("[Cleanup] Stopping audio unit...")
@@ -145,45 +151,16 @@ class AudioEngine {
         currentDeviceID = nil
     }
 
+    /// Move output to another device. If any step fails, output returns to the
+    /// previous device and the error is thrown.
     func switchDevice(_ deviceID: AudioDeviceID) throws {
         guard let unit = outputUnit else {
             throw AudioEngineError.unitNotInitialized
         }
 
-        var isRunning: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        let wasRunning = AudioUnitGetProperty(
-            unit,
-            kAudioOutputUnitProperty_IsRunning,
-            kAudioUnitScope_Global,
-            0,
-            &isRunning,
-            &size
-        ) == noErr && isRunning != 0
-
-        if wasRunning {
-            AudioOutputUnitStop(unit)
-        }
-
-        var newDeviceID = deviceID
-        let status = AudioUnitSetProperty(
-            unit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &newDeviceID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-
-        guard status == noErr else {
-            throw AudioEngineError.deviceSwitchFailed(status)
-        }
-
+        let output = AUHALOutput(unit: unit, configureFormat: { [unowned self] in try self.setFormat() })
+        try OutputSwitch.perform(on: output, from: currentDeviceID, to: deviceID, shouldRun: shouldRun)
         currentDeviceID = deviceID
-
-        if wasRunning {
-            AudioOutputUnitStart(unit)
-        }
     }
 
     private func setOutputDevice(_ deviceID: AudioDeviceID) throws {
@@ -212,13 +189,13 @@ class AudioEngine {
         }
 
         var format = AudioStreamBasicDescription(
-            mSampleRate: Double(RadioformConfig.activeSampleRate),
+            mSampleRate: Double(RadioformConfig.sampleRate),
             mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
             mBytesPerPacket: 4,
             mFramesPerPacket: 1,
             mBytesPerFrame: 4,
-            mChannelsPerFrame: RadioformConfig.defaultChannels,
+            mChannelsPerFrame: RadioformConfig.channels,
             mBitsPerChannel: 32,
             mReserved: 0
         )
@@ -292,6 +269,80 @@ class AudioEngine {
         }
     }
 
+}
+
+/// The output-unit operations needed to change device, so the switch and
+/// rollback order can be tested without audio hardware.
+protocol SwitchableOutput {
+    func setDevice(_ deviceID: AudioDeviceID) -> OSStatus
+    func configureFormat() throws
+    func start() -> OSStatus
+    func stop()
+}
+
+private struct AUHALOutput: SwitchableOutput {
+    let unit: AudioUnit
+    let configureFormatHandler: () throws -> Void
+
+    init(unit: AudioUnit, configureFormat: @escaping () throws -> Void) {
+        self.unit = unit
+        self.configureFormatHandler = configureFormat
+    }
+
+    func setDevice(_ deviceID: AudioDeviceID) -> OSStatus {
+        var id = deviceID
+        return AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &id,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+    }
+
+    func configureFormat() throws { try configureFormatHandler() }
+    func start() -> OSStatus { AudioOutputUnitStart(unit) }
+    func stop() { AudioOutputUnitStop(unit) }
+}
+
+enum OutputSwitch {
+    static func perform(
+        on output: SwitchableOutput,
+        from previousID: AudioDeviceID?,
+        to deviceID: AudioDeviceID,
+        shouldRun: Bool
+    ) throws {
+        output.stop()
+        do {
+            try moveOutput(output, to: deviceID, shouldRun: shouldRun)
+        } catch {
+            print("[AudioEngine] Failed to switch to device \(deviceID): \(error)")
+            restore(output, to: previousID, shouldRun: shouldRun)
+            throw error
+        }
+    }
+
+    private static func moveOutput(_ output: SwitchableOutput, to deviceID: AudioDeviceID, shouldRun: Bool) throws {
+        let setStatus = output.setDevice(deviceID)
+        guard setStatus == noErr else { throw AudioEngineError.deviceSwitchFailed(setStatus) }
+        // Changing device can reset the stream format.
+        try output.configureFormat()
+        guard shouldRun else { return }
+        let startStatus = output.start()
+        guard startStatus == noErr else { throw AudioEngineError.startFailed(startStatus) }
+    }
+
+    private static func restore(_ output: SwitchableOutput, to previousID: AudioDeviceID?, shouldRun: Bool) {
+        guard let previousID, previousID != 0 else { return }
+        do {
+            output.stop()
+            try moveOutput(output, to: previousID, shouldRun: shouldRun)
+            print("[AudioEngine] Output restored to device \(previousID)")
+        } catch {
+            print("[AudioEngine] WARNING: Could not restore output to device \(previousID): \(error)")
+        }
+    }
 }
 
 enum AudioEngineError: Error, CustomStringConvertible {

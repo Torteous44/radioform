@@ -1,7 +1,7 @@
 import Foundation
 import CoreAudio
 
-class DeviceMonitor {
+final class DeviceMonitor {
     private let registry: DeviceRegistry
     private let proxyManager: ProxyDeviceManager
     private let memoryManager: SharedMemoryManager
@@ -27,6 +27,8 @@ class DeviceMonitor {
         self.discovery = discovery
         self.audioEngine = audioEngine
     }
+
+    // MARK: - Listener registration (main thread)
 
     func registerListeners() {
         guard !listenersRegistered else { return }
@@ -116,7 +118,23 @@ class DeviceMonitor {
         lastHandledTime = .distantPast
     }
 
-    fileprivate func handleDeviceListChanged() {
+    // MARK: - Callback trampolines (CoreAudio notification thread -> main queue)
+
+    fileprivate func enqueueDeviceListChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleDeviceListChanged()
+        }
+    }
+
+    fileprivate func enqueueDefaultOutputChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleDefaultOutputChanged()
+        }
+    }
+
+    // MARK: - Main-queue state mutation
+
+    private func handleDeviceListChanged() {
         let oldDevices = registry.devices
         let newDevices = discovery.enumeratePhysicalDevices()
 
@@ -128,23 +146,25 @@ class DeviceMonitor {
         }
 
         for device in addedDevices {
-            print("Device added: \(device.name) (\(discovery.transportTypeName(device.transportType)))")
+            print("[Device] Added: \(device.name) (\(discovery.transportTypeName(device.transportType))) [\(device.uid)]")
             _ = memoryManager.createMemory(for: device.uid)
         }
 
         for device in removedDevices {
-            print("Device removed: \(device.name) (\(discovery.transportTypeName(device.transportType)))")
+            print("[Device] Removed: \(device.name) (\(discovery.transportTypeName(device.transportType))) [\(device.uid)]")
             memoryManager.removeMemory(for: device.uid)
         }
 
-        registry.update(newDevices)
-
         if !addedDevices.isEmpty || !removedDevices.isEmpty {
-            reloadDriver()
+            registry.update(newDevices)
         }
+
+        // A proxy may have appeared after the driver's re-add cooldown without
+        // any change to the physical device list; check on every list event.
+        proxyManager.attemptProxyUpgradeForCurrentDefault()
     }
 
-    fileprivate func handleDefaultOutputChanged() {
+    private func handleDefaultOutputChanged() {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -173,14 +193,13 @@ class DeviceMonitor {
         lastHandledDeviceID = deviceID
         lastHandledTime = now
 
-        guard let name = getDeviceName(deviceID),
-              let uid = getDeviceUID(deviceID) else {
+        guard let uid = getDeviceUID(deviceID) else {
             return
         }
 
-        print("Default output changed: \(name)")
-
-        if name.contains("Radioform") {
+        if ProxyUID.isProxyUID(uid) {
+            let name = getDeviceName(deviceID) ?? uid
+            print("[DefaultOutput] \(name)")
             proxyManager.handleProxySelection(uid, deviceID: deviceID)
 
             let targetID = proxyManager.activePhysicalDeviceID
@@ -188,26 +207,24 @@ class DeviceMonitor {
                 do {
                     try audioEngine.switchDevice(targetID)
                 } catch {
-                    print("Failed to switch audio engine device: \(error)")
+                    print("[DeviceMonitor] Failed to switch audio engine device: \(error)")
                 }
             } else {
-                print("Warning: No active physical device mapped for proxy \(uid)")
+                print("[DeviceMonitor] Warning: No active physical device mapped for proxy \(uid)")
             }
         } else {
+            let name = getDeviceName(deviceID) ?? uid
+            print("[DefaultOutput] \(name)")
             proxyManager.handlePhysicalSelection(uid)
 
             if let physical = registry.find(uid: uid) {
                 do {
                     try audioEngine.switchDevice(physical.id)
                 } catch {
-                    print("Failed to switch audio engine device: \(error)")
+                    print("[DeviceMonitor] Failed to switch audio engine device: \(error)")
                 }
             }
         }
-    }
-
-    private func reloadDriver() {
-        print("Driver reload required - restart coreaudiod with: sudo killall coreaudiod")
     }
 
     private func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
@@ -246,7 +263,7 @@ class DeviceMonitor {
 }
 
 // File-level C callbacks — stable function pointers required for AudioObjectRemovePropertyListener.
-// AudioObjectPropertyListenerProc requires non-optional UnsafePointer<AudioObjectPropertyAddress>.
+// They run on a CoreAudio notification thread and only hand work to the main queue.
 private func deviceListChangedCallbackC(
     _ objectID: AudioObjectID,
     _ numAddresses: UInt32,
@@ -255,7 +272,7 @@ private func deviceListChangedCallbackC(
 ) -> OSStatus {
     guard let clientData else { return noErr }
     Unmanaged<DeviceMonitor>.fromOpaque(clientData).takeUnretainedValue()
-        .handleDeviceListChanged()
+        .enqueueDeviceListChanged()
     return noErr
 }
 
@@ -267,6 +284,6 @@ private func defaultOutputChangedCallbackC(
 ) -> OSStatus {
     guard let clientData else { return noErr }
     Unmanaged<DeviceMonitor>.fromOpaque(clientData).takeUnretainedValue()
-        .handleDefaultOutputChanged()
+        .enqueueDefaultOutputChanged()
     return noErr
 }

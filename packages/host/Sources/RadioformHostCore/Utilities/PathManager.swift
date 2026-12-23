@@ -24,15 +24,6 @@ struct PathManager {
         return url
     }()
 
-    static func sharedMemoryPath(uid: String) -> String {
-        let safeUID = sanitizeUID(uid)
-        return "/tmp/radioform-\(safeUID)"
-    }
-
-    static var controlFilePath: String {
-        return "/tmp/radioform-devices.txt"
-    }
-
     static var presetFilePath: URL {
         return appSupportDir.appendingPathComponent("preset.json")
     }
@@ -82,12 +73,5 @@ struct PathManager {
         } catch {
             throw PathManagerError.directoryCreationFailed(url.path)
         }
-    }
-
-    private static func sanitizeUID(_ uid: String) -> String {
-        return uid
-            .replacingOccurrences(of: ":", with: "_")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: " ", with: "_")
     }
 }

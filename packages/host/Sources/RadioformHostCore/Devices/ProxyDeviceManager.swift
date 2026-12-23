@@ -1,11 +1,12 @@
 import Foundation
 import CoreAudio
 
-class ProxyDeviceManager {
+final class ProxyDeviceManager {
     private let registry: DeviceRegistry
+    private let memoryManager: SharedMemoryManager
     private var isAutoSwitching = false
     private var lastSwitchTime: Date = .distantPast
-    private let switchCooldown: TimeInterval = 0.5
+    private let switchCooldown: TimeInterval = RadioformConfig.deviceSwitchCooldown
     private var monitoredProxyDeviceID: AudioDeviceID?
     private var monitoredVolumeElements: [UInt32] = []
     private var monitoredMuteRegistered = false
@@ -13,20 +14,30 @@ class ProxyDeviceManager {
     private let volumeForwardEpsilon: Float32 = 0.001
     private var lastForwardedProxyVolume: Float32?
 
+    /// Physical device UID whose shared-memory ring the renderer should read.
+    /// Only read/written on the main queue; the render thread never reads it.
     var activeProxyUID: String?
     var activePhysicalDeviceID: AudioDeviceID = 0
     var activeProxyDeviceID: AudioDeviceID = 0
 
-    init(registry: DeviceRegistry) {
+    init(registry: DeviceRegistry, memoryManager: SharedMemoryManager) {
         self.registry = registry
+        self.memoryManager = memoryManager
     }
 
     deinit {
         stopVolumeForwarding()
     }
 
+    private func setActiveState(physicalUID: String?, physicalDeviceID: AudioDeviceID, proxyDeviceID: AudioDeviceID) {
+        activeProxyUID = physicalUID
+        activePhysicalDeviceID = physicalDeviceID
+        activeProxyDeviceID = proxyDeviceID
+        memoryManager.setActiveUID(physicalUID)
+    }
+
     func findProxyDevice(forPhysicalUID physicalUID: String) -> AudioDeviceID? {
-        let proxyUID = physicalUID + "-radioform"
+        let proxyUID = ProxyUID.proxyUID(forPhysicalUID: physicalUID)
 
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -88,6 +99,39 @@ class ProxyDeviceManager {
         return result == noErr
     }
 
+    /// Poll for the proxy device matching the current default physical device.
+    /// Replaces the old fixed startup sleep; returns true if a proxy is available
+    /// (or the current default is already a proxy).
+    @discardableResult
+    func waitForProxyForCurrentDefault(timeout: TimeInterval, shouldAbort: () -> Bool = { false }) -> Bool {
+        guard let currentDeviceID = getCurrentDefaultDevice(),
+              let uid = getDeviceUID(currentDeviceID) else {
+            return false
+        }
+        if ProxyUID.isProxyUID(uid) {
+            return true
+        }
+        guard registry.find(uid: uid) != nil else {
+            return false
+        }
+        if findProxyDevice(forPhysicalUID: uid) != nil {
+            return true
+        }
+
+        print("[Proxy] Waiting up to \(String(format: "%.1f", timeout))s for proxy device...")
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if shouldAbort() { return false }
+            Thread.sleep(forTimeInterval: RadioformConfig.proxyPollInterval)
+            if findProxyDevice(forPhysicalUID: uid) != nil {
+                print("[Proxy] Proxy device appeared")
+                return true
+            }
+        }
+        print("[Proxy] WARNING: Proxy device did not appear within \(String(format: "%.1f", timeout))s")
+        return false
+    }
+
     func autoSelectProxy() {
         guard let currentDeviceID = getCurrentDefaultDevice() else {
             print("[AutoSelect] ERROR: Could not get current default device")
@@ -100,15 +144,17 @@ class ProxyDeviceManager {
             return
         }
 
-        print("[AutoSelect] Current default device: \(name) (\(uid))")
+        print("[AutoSelect] Current default device: \(name)")
 
-        if name.contains("Radioform") {
-            // If we're already on a proxy, make sure we map it to the physical device.
-            if let physicalUID = uid.components(separatedBy: "-radioform").first,
+        if ProxyUID.isProxyUID(uid) {
+            // Already on a proxy: map it to the physical device.
+            if let physicalUID = ProxyUID.physicalUID(fromProxyUID: uid),
                let physicalDevice = registry.find(uid: physicalUID) {
-                activeProxyUID = physicalUID
-                activePhysicalDeviceID = physicalDevice.id
-                activeProxyDeviceID = currentDeviceID
+                setActiveState(
+                    physicalUID: physicalUID,
+                    physicalDeviceID: physicalDevice.id,
+                    proxyDeviceID: currentDeviceID
+                )
                 startVolumeForwarding(proxyDeviceID: currentDeviceID)
                 enqueueProxyVolumeForward(force: true)
                 print("[AutoSelect] Already on proxy device - mapped to \(physicalDevice.name)")
@@ -118,7 +164,7 @@ class ProxyDeviceManager {
             return
         }
 
-        guard registry.find(uid: uid) != nil else {
+        guard let physicalDevice = registry.find(uid: uid) else {
             print("[AutoSelect] Current device not in registry - no proxy available")
             return
         }
@@ -132,9 +178,7 @@ class ProxyDeviceManager {
         let originalVolume = getDeviceVolume(currentDeviceID)
         if let volume = originalVolume {
             print("[AutoSelect] Physical device volume: \(String(format: "%.0f%%", volume * 100))")
-            if setDeviceVolume(proxyID, volume: volume) {
-                print("[AutoSelect] ✓ Set proxy volume to \(String(format: "%.0f%%", volume * 100))")
-            }
+            _ = setDeviceVolume(proxyID, volume: volume)
         }
 
         print("[AutoSelect] Switching to proxy device...")
@@ -142,9 +186,11 @@ class ProxyDeviceManager {
         lastSwitchTime = Date()
         if setDefaultOutputDevice(proxyID) {
             print("[AutoSelect] ✓ Successfully switched to proxy")
-            activeProxyUID = uid
-            activePhysicalDeviceID = currentDeviceID
-            activeProxyDeviceID = proxyID
+            setActiveState(
+                physicalUID: uid,
+                physicalDeviceID: physicalDevice.id,
+                proxyDeviceID: proxyID
+            )
             startVolumeForwarding(proxyDeviceID: proxyID)
             enqueueProxyVolumeForward(force: true)
         } else {
@@ -157,41 +203,42 @@ class ProxyDeviceManager {
     /// If current output is a proxy, this also updates activeProxy* state.
     func resolveCurrentOutputDevice(in devices: [PhysicalDevice]) -> PhysicalDevice? {
         guard let currentDeviceID = getCurrentDefaultDevice(),
-              let uid = getDeviceUID(currentDeviceID),
-              let name = getDeviceName(currentDeviceID) else {
+              let uid = getDeviceUID(currentDeviceID) else {
             return nil
         }
 
-        if name.contains("Radioform") {
-            if let physicalUID = uid.components(separatedBy: "-radioform").first,
-               let physicalDevice = devices.first(where: { $0.uid == physicalUID }) {
-                activeProxyUID = physicalUID
-                activePhysicalDeviceID = physicalDevice.id
-                activeProxyDeviceID = currentDeviceID
-                return physicalDevice
+        if ProxyUID.isProxyUID(uid) {
+            guard let physicalUID = ProxyUID.physicalUID(fromProxyUID: uid),
+                  let physicalDevice = devices.first(where: { $0.uid == physicalUID }) else {
+                return nil
             }
-            return nil
+            setActiveState(
+                physicalUID: physicalUID,
+                physicalDeviceID: physicalDevice.id,
+                proxyDeviceID: currentDeviceID
+            )
+            return physicalDevice
         }
 
         return devices.first(where: { $0.uid == uid })
     }
 
     func handleProxySelection(_ proxyUID: String, deviceID: AudioDeviceID) {
-        if let physicalUID = proxyUID.components(separatedBy: "-radioform").first,
+        if let physicalUID = ProxyUID.physicalUID(fromProxyUID: proxyUID),
            let physicalDevice = registry.find(uid: physicalUID) {
-            print("Routing to: \(physicalDevice.name)")
+            print("[Proxy] Routing to: \(physicalDevice.name)")
 
-            activeProxyUID = physicalUID
-            activePhysicalDeviceID = physicalDevice.id
-            activeProxyDeviceID = deviceID
+            setActiveState(
+                physicalUID: physicalUID,
+                physicalDeviceID: physicalDevice.id,
+                proxyDeviceID: deviceID
+            )
             startVolumeForwarding(proxyDeviceID: deviceID)
             enqueueProxyVolumeForward(force: true)
         } else {
             // The selected proxy has no physical mapping (stale/unplugged). Tear down forwarding state.
             stopVolumeForwarding()
-            activeProxyUID = nil
-            activePhysicalDeviceID = 0
-            activeProxyDeviceID = 0
+            setActiveState(physicalUID: nil, physicalDeviceID: 0, proxyDeviceID: 0)
         }
 
         // Delay resetting the flag to prevent race conditions with rapid callbacks
@@ -220,37 +267,54 @@ class ProxyDeviceManager {
                 _ = setDeviceVolume(proxyID, volume: volume)
             }
 
-            print("Auto-switching to Radioform proxy")
+            print("[Proxy] Auto-switching to Radioform proxy for \(physicalDevice.name)")
             isAutoSwitching = true
             lastSwitchTime = now
             if setDefaultOutputDevice(proxyID) {
-                activeProxyDeviceID = proxyID
-                activePhysicalDeviceID = physicalDevice.id
+                setActiveState(
+                    physicalUID: physicalUID,
+                    physicalDeviceID: physicalDevice.id,
+                    proxyDeviceID: proxyID
+                )
                 startVolumeForwarding(proxyDeviceID: proxyID)
                 enqueueProxyVolumeForward(force: true)
             } else {
-                print("Warning: Failed to switch system default output to proxy device")
+                print("[Proxy] Warning: Failed to switch system default output to proxy device")
                 isAutoSwitching = false
                 stopVolumeForwarding()
             }
         } else {
             stopVolumeForwarding()
-            print("Warning: No proxy found for this device")
+            print("[Proxy] Warning: No proxy found for this device")
         }
         // Note: isAutoSwitching is reset in handleProxySelection after delay
+    }
+
+    /// Called when the device list changes: if the current default output is a
+    /// physical device in the registry whose proxy has now appeared (driver
+    /// re-add cooldown), auto-switch to the proxy using the normal cooldown /
+    /// isAutoSwitching guards.
+    func attemptProxyUpgradeForCurrentDefault() {
+        guard let currentDeviceID = getCurrentDefaultDevice(),
+              let uid = getDeviceUID(currentDeviceID) else {
+            return
+        }
+        guard !ProxyUID.isProxyUID(uid) else { return }
+        guard registry.find(uid: uid) != nil else { return }
+        guard findProxyDevice(forPhysicalUID: uid) != nil else { return }
+        handlePhysicalSelection(uid)
     }
 
     func restorePhysicalDevice() -> Bool {
         stopVolumeForwarding()
 
         guard let currentDeviceID = getCurrentDefaultDevice(),
-              let name = getDeviceName(currentDeviceID),
-              name.contains("Radioform") else {
+              let proxyUID = getDeviceUID(currentDeviceID),
+              ProxyUID.isProxyUID(proxyUID) else {
             return false
         }
 
-        guard let proxyUID = getDeviceUID(currentDeviceID),
-              let physicalUID = proxyUID.components(separatedBy: "-radioform").first,
+        guard let physicalUID = ProxyUID.physicalUID(fromProxyUID: proxyUID),
               let physicalDevice = registry.find(uid: physicalUID) else {
             return false
         }
@@ -272,7 +336,7 @@ class ProxyDeviceManager {
         )
 
         if result == noErr {
-            print("[Cleanup] ✓ Restored to \(physicalDevice.name)")
+            print("[Cleanup] ✓ Restored output to \(physicalDevice.name)")
             Thread.sleep(forTimeInterval: RadioformConfig.physicalDeviceSwitchDelay)
             return true
         }
@@ -533,7 +597,21 @@ class ProxyDeviceManager {
         }
     }
 
-    fileprivate func handleProxyVolumeChanged(from objectID: AudioObjectID) {
+    /// Entry points from CoreAudio notification callbacks: hop to the main
+    /// queue so all proxy state mutations are serialized there.
+    fileprivate func enqueueProxyVolumeChanged(from objectID: AudioObjectID) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleProxyVolumeChanged(from: objectID)
+        }
+    }
+
+    fileprivate func enqueueProxyMuteChanged(from objectID: AudioObjectID) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleProxyMuteChanged(from: objectID)
+        }
+    }
+
+    private func handleProxyVolumeChanged(from objectID: AudioObjectID) {
         guard monitoredProxyDeviceID == objectID, activeProxyDeviceID == objectID else {
             return
         }
@@ -541,7 +619,7 @@ class ProxyDeviceManager {
         enqueueProxyVolumeForward()
     }
 
-    fileprivate func handleProxyMuteChanged(from objectID: AudioObjectID) {
+    private func handleProxyMuteChanged(from objectID: AudioObjectID) {
         guard monitoredProxyDeviceID == objectID, activeProxyDeviceID == objectID else {
             return
         }
@@ -588,17 +666,7 @@ class ProxyDeviceManager {
     }
 
     /// Re-register the proxy volume listener after sleep/wake.
-    ///
-    /// coreaudiod silently drops all AudioObjectAddPropertyListener registrations
-    /// when it restarts (which happens on sleep/wake). Calling startVolumeForwarding
-    /// directly would no-op if the proxy device ID is unchanged (the common case),
-    /// so we force teardown first to clear monitoredProxyDeviceID and bypass that guard.
-    ///
-    /// Because coreaudiod may not be ready immediately after wake, this method retries
-    /// registration with increasing delays if the initial attempt fails.
     func reregisterVolumeForwarding(attempt: Int = 1) {
-        // stopVolumeForwarding clears monitoredProxyDeviceID, so the same-ID
-        // early-return guard in startVolumeForwarding will not block re-registration.
         stopVolumeForwarding()
 
         guard activeProxyDeviceID != 0 else {
@@ -678,7 +746,7 @@ private func proxyVolumeChangedCallback(
 ) -> OSStatus {
     guard let clientData else { return noErr }
     let manager = Unmanaged<ProxyDeviceManager>.fromOpaque(clientData).takeUnretainedValue()
-    manager.handleProxyVolumeChanged(from: objectID)
+    manager.enqueueProxyVolumeChanged(from: objectID)
     return noErr
 }
 
@@ -690,6 +758,6 @@ private func proxyMuteChangedCallback(
 ) -> OSStatus {
     guard let clientData else { return noErr }
     let manager = Unmanaged<ProxyDeviceManager>.fromOpaque(clientData).takeUnretainedValue()
-    manager.handleProxyMuteChanged(from: objectID)
+    manager.enqueueProxyMuteChanged(from: objectID)
     return noErr
 }

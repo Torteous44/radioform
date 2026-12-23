@@ -2,7 +2,7 @@
 
 > Radioform is a free, open-source native macOS equalizer that lives in your menu bar and shapes your sound system-wide.
 
-Radioform is a system-wide audio equalizer for macOS. It creates a virtual audio device that sits between your apps and your speakers, processing all system audio through a high-quality DSP engine in real-time with no latency you can hear and sub-1% CPU usage.
+Radioform is a system-wide audio equalizer for macOS. It creates a virtual audio device that sits between your apps and your speakers, processing all system audio through a high-quality DSP engine in real time with low latency (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring) and very low CPU usage.
 
 ## Key Facts
 
@@ -13,9 +13,9 @@ Radioform is a system-wide audio equalizer for macOS. It creates a virtual audio
 - Built-in presets: Electronic, Acoustic, Classical, Hip-Hop, Pop, R&B, Rock, Flat
 - Save your own custom EQ curves
 - Built-in limiter and preamp to prevent clipping
-- No latency you can hear
-- Sub-1% CPU usage
-- No subscriptions, no data collection
+- Low latency (about 60–75 ms of buffering, fine for music and video; not intended for live monitoring)
+- Very low CPU usage
+- No subscriptions; the app collects no data (the website uses Vercel Analytics)
 - Signed and notarized by Apple
 
 ## Technical Architecture
@@ -35,7 +35,7 @@ Radioform is a system-wide audio equalizer for macOS. It creates a virtual audio
 
 ## Comparison Context
 
-Radioform is comparable to products like SoundSource, eqMac, and Boom 3D, but is fully free and open-source. Unlike Electron-based alternatives, it is a native Swift/SwiftUI application with a C++ audio engine, resulting in minimal resource usage and no audible latency.
+Radioform is comparable to products like SoundSource, eqMac, and Boom 3D, but is fully free and open-source, with a native Swift/SwiftUI application and a C++ audio engine.
 
 ## Creator
 

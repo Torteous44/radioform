@@ -6,7 +6,7 @@ import "./globals.css";
 const instrumentSerif = Instrument_Serif({
   weight: "400",
   subsets: ["latin"],
-  variable: "--font-serif",
+  variable: "--font-instrument-serif",
 });
 
 const ibmPlexMono = IBM_Plex_Mono({
@@ -42,9 +42,6 @@ export const metadata: Metadata = {
   alternates: {
     canonical: "/",
   },
-  icons: {
-    icon: "/favicon.ico",
-  },
   openGraph: {
     title: "Radioform: A macOS EQ App",
     description:
@@ -55,7 +52,7 @@ export const metadata: Metadata = {
     locale: "en_US",
     images: [
       {
-        url: "/socialpreview.png",
+        url: "/socialpreview.jpg",
         width: 1200,
         height: 630,
         alt: "Radioform: A macOS EQ App",
@@ -67,7 +64,7 @@ export const metadata: Metadata = {
     title: "Radioform: A macOS EQ App",
     description:
       "Radioform is an open source macOS EQ app that lives in your menubar.",
-    images: ["/socialpreview.png"],
+    images: ["/socialpreview.jpg"],
   },
   robots: {
     index: true,
@@ -85,10 +82,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body
-        className={`${instrumentSerif.variable} ${ibmPlexMono.variable} antialiased`}
-      >
+    <html
+      lang="en"
+      className={`${instrumentSerif.variable} ${ibmPlexMono.variable}`}
+    >
+      <body className="antialiased">
         {children}
         <Analytics />
       </body>

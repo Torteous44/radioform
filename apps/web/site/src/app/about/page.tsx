@@ -5,23 +5,33 @@ import Link from "next/link";
 export const metadata: Metadata = {
   title: "How Radioform Works: A System-Wide macOS Equalizer",
   description:
-    "Learn how Radioform works: a native C++ audio engine, virtual audio device, 10-band EQ, built-in presets, and low-latency system-wide sound for macOS.",
+    "Learn how Radioform works: a native C++ audio engine, virtual audio device, 10-band EQ, built-in presets, and system-wide sound on macOS.",
   alternates: {
     canonical: "/about",
   },
   openGraph: {
     title: "How Radioform Works: A System-Wide macOS Equalizer",
     description:
-      "Learn how Radioform works: a native C++ audio engine, virtual audio device, 10-band EQ, built-in presets, and low-latency system-wide sound for macOS.",
+      "Learn how Radioform works: a native C++ audio engine, virtual audio device, 10-band EQ, built-in presets, and system-wide sound on macOS.",
     url: "https://radioform.app/about",
+    siteName: "Radioform",
+    type: "website",
+    locale: "en_US",
     images: [
       {
-        url: "/demo/radioform.png",
-        width: 1024,
-        height: 1024,
+        url: "/about-og.jpg",
+        width: 1200,
+        height: 630,
         alt: "Radioform menu bar app showing a 10-band equalizer and genre presets",
       },
     ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "How Radioform Works: A System-Wide macOS Equalizer",
+    description:
+      "Learn how Radioform works: a native C++ audio engine, virtual audio device, 10-band EQ, built-in presets, and system-wide sound on macOS.",
+    images: ["/about-og.jpg"],
   },
 };
 
@@ -48,15 +58,18 @@ export default function Technology() {
     <main className="min-h-screen px-4 sm:px-6 py-12 sm:py-16">
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(aboutJsonLd) }}
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(aboutJsonLd).replace(/</g, "\\u003c"),
+        }}
       />
       <div className="max-w-[26rem] mx-auto">
-        <div className="relative mt-6 mb-12 hover-underline">
+        <div className="mt-6 mb-12">
           <Link
             href="/"
-            className="absolute top-0 left-0 z-10 text-[10px] text-black  hover:border-black"
+            className="mb-4 inline-flex items-center gap-1 text-sm text-neutral-700 hover:text-black hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-black"
           >
             <svg
+              aria-hidden="true"
               xmlns="http://www.w3.org/2000/svg"
               width="14"
               height="14"
@@ -66,18 +79,18 @@ export default function Technology() {
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="inline-block mr-1 scale-y-[0.8] mb-0.5"
+              className="inline-block scale-y-[0.8]"
             >
               <path d="M19 12H5" />
               <path d="m12 19-7-7 7-7" />
             </svg>
-            Back
+            Back to home
           </Link>
           <Image
-            src="/demo/radioform.png"
+            src="/demo/radioform.jpg"
             alt="Radioform menu bar app showing a 10-band equalizer and genre presets"
-            width={1024}
-            height={1024}
+            width={1712}
+            height={1442}
             priority
             sizes="(min-width: 640px) 512px, 100vw"
             className="w-full rounded"
@@ -154,8 +167,9 @@ export default function Technology() {
               on to your real speakers or headphones.
             </p>
             <p className="text-black mt-4">
-              You won&apos;t hear a delay. You&apos;ll just notice things sound
-              better.
+              Latency is low—about 60–75 ms of buffering, which is fine for
+              music and video and not intended for live monitoring. You&apos;ll
+              just notice things sound better.
             </p>
             <p className="text-black mt-4">
               The driver writes to shared memory. The host reads it, runs the
@@ -172,8 +186,9 @@ export default function Technology() {
               Performance
             </h2>
             <p className="text-black">
-              Under 1% CPU on Apple Silicon. No delay you can hear. Ten bands,
-              32 Hz to 16 kHz.
+              Very low CPU usage on Apple Silicon. Low latency (about 60–75 ms
+              of buffering, fine for music and video; not intended for live
+              monitoring). Ten bands, 32 Hz to 16 kHz.
             </p>
             <p className="text-black mt-4">
               The DSP runs in its own process with buffers set up ahead of time.
@@ -214,41 +229,22 @@ export default function Technology() {
                 notarized by Apple. Updates come through Sparkle.
               </p>
               <p>
-                Open source under GPLv3. Free, no subscription, no data
-                collection. It&apos;s just an EQ.
+                Open source under GPLv3. Free, no subscription, and the app
+                collects no data (this website uses Vercel Analytics). It&apos;s
+                just an EQ.
               </p>
             </div>
           </section>
         </div>
 
         {/* CTA Buttons */}
-        <div className="flex flex-col sm:flex-row gap-3 mt-12">
-          <button
-            disabled
-            className="sm:hidden px-5 py-1.5 bg-neutral-300 text-neutral-500 text-sm rounded-full inline-flex items-center justify-center gap-2 cursor-not-allowed"
-            style={{
-              backgroundImage:
-                "radial-gradient(75% 50% at 50% 0%, rgba(255,255,255,0.3) 12%, transparent), radial-gradient(75% 50% at 50% 85%, rgba(255,255,255,0.15), transparent)",
-              boxShadow: "inset 0 0 2px 1px rgba(255, 255, 255, 0.2)",
-            }}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="14"
-              height="14"
-              fill="currentColor"
-              viewBox="0 0 16 16"
-              className="mb-[2px]"
-            >
-              <path d="M11.182.008C11.148-.03 9.923.023 8.857 1.18c-1.066 1.156-.902 2.482-.878 2.516s1.52.087 2.475-1.258.762-2.391.728-2.43m3.314 11.733c-.048-.096-2.325-1.234-2.113-3.422s1.675-2.789 1.698-2.854-.597-.79-1.254-1.157a3.7 3.7 0 0 0-1.563-.434c-.108-.003-.483-.095-1.254.116-.508.139-1.653.589-1.968.607-.316.018-1.256-.522-2.267-.665-.647-.125-1.333.131-1.824.328-.49.196-1.422.754-2.074 2.237-.652 1.482-.311 3.83-.067 4.56s.625 1.924 1.273 2.796c.576.984 1.34 1.667 1.659 1.899s1.219.386 1.843.067c.502-.308 1.408-.485 1.766-.472.357.013 1.061.154 1.782.539.571.197 1.111.115 1.652-.105.541-.221 1.324-1.059 2.238-2.758q.52-1.185.473-1.282" />
-            </svg>
-            Download on your mac
-          </button>
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 mt-12">
           <a
             href={DOWNLOAD_URL}
-            className="hidden sm:inline-flex btn-primary px-4 py-1.5 text-white text-sm rounded-full items-center justify-center gap-2"
+            className="btn-primary px-5 py-1.5 text-white text-sm rounded-full inline-flex items-center justify-center gap-2"
           >
             <svg
+              aria-hidden="true"
               xmlns="http://www.w3.org/2000/svg"
               width="14"
               height="14"
@@ -258,7 +254,7 @@ export default function Technology() {
             >
               <path d="M11.182.008C11.148-.03 9.923.023 8.857 1.18c-1.066 1.156-.902 2.482-.878 2.516s1.52.087 2.475-1.258.762-2.391.728-2.43m3.314 11.733c-.048-.096-2.325-1.234-2.113-3.422s1.675-2.789 1.698-2.854-.597-.79-1.254-1.157a3.7 3.7 0 0 0-1.563-.434c-.108-.003-.483-.095-1.254.116-.508.139-1.653.589-1.968.607-.316.018-1.256-.522-2.267-.665-.647-.125-1.333.131-1.824.328-.49.196-1.422.754-2.074 2.237-.652 1.482-.311 3.83-.067 4.56s.625 1.924 1.273 2.796c.576.984 1.34 1.667 1.659 1.899s1.219.386 1.843.067c.502-.308 1.408-.485 1.766-.472.357.013 1.061.154 1.782.539.571.197 1.111.115 1.652-.105.541-.221 1.324-1.059 2.238-2.758q.52-1.185.473-1.282" />
             </svg>
-            Download
+            <span className="-translate-y-px">Download for Mac</span>
           </a>
           <a
             href={GITHUB_URL}
@@ -268,6 +264,9 @@ export default function Technology() {
           >
             GitHub
           </a>
+          <span className="text-xs text-neutral-600 text-center sm:text-left">
+            macOS 13+
+          </span>
         </div>
 
         {/* Footer */}
